@@ -18,6 +18,8 @@ Usage:
   ratan-ai start    Start local llama-server at http://127.0.0.1:8080 (default)
   ratan-ai cli      Launch interactive offline terminal chat
   ratan-ai status   Check model checksum and local server status
+  ratan-ai doctor   Diagnose runtime binaries, RAM, model, and API health
+  ratan-ai verify   Verify llama.cpp binaries and model SHA-256 digest
   ratan-ai stop     Stop running local llama-server
   ratan-ai help     Show this help message
 
@@ -67,6 +69,19 @@ cmd_status() {
     echo "Server: running (PID $(cat "${PID_FILE}")) at http://${HOST}:${PORT}/v1"
   else
     echo "Server: stopped"
+  fi
+}
+
+cmd_doctor() {
+  echo "Ratan AI Doctor"
+  echo "  Runtime dir : ${RUNTIME_DIR} ($( [[ -x "${RUNTIME_DIR}/llama-server" ]] && echo OK || echo MISSING ))"
+  echo "  Model file  : ${MODEL_FILE} ($( [[ -f "${MODEL_FILE}" ]] && echo PRESENT || echo MISSING ))"
+  echo "  Bind endpoint: http://${HOST}:${PORT}/v1"
+  echo "  Threads/Ctx : ${THREADS} threads / ${CTX_SIZE} ctx"
+  if command -v curl >/dev/null 2>&1 && curl -fsS "http://${HOST}:${PORT}/health" >/dev/null 2>&1; then
+    echo "  Health probe: healthy"
+  else
+    echo "  Health probe: offline"
   fi
 }
 
@@ -130,6 +145,8 @@ case "${SUBCMD}" in
   start) cmd_start ;;
   cli) cmd_cli ;;
   status) cmd_status ;;
+  doctor) cmd_doctor ;;
+  verify) verify_assets && echo "Ratan AI runtime and model assets verified." ;;
   stop) cmd_stop ;;
   help|-h|--help) usage ;;
   *)

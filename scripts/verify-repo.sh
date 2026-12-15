@@ -20,9 +20,17 @@ for bin in \
   [[ -x "$bin" ]] || { echo "FAIL: missing executable bit on $bin" >&2; exit 1; }
 done
 
-echo "Testing offline ratan-collections and ratan-ai help/status..."
+echo "Testing offline ratan-collections, ratan-ai, and audit scripts..."
 ./lite-ai/config/includes.chroot/usr/local/bin/ratan-collections >/dev/null
 ./lite-ai/config/includes.chroot/usr/local/bin/ratan-ai help >/dev/null
 ./lite-ai/config/includes.chroot/usr/local/bin/ratan-ai status >/dev/null
+./lite-ai/config/includes.chroot/usr/local/bin/ratan-ai doctor >/dev/null
+./lite-ai/config/includes.chroot/usr/local/bin/ratan-audit --help >/dev/null
+./config/includes.chroot/usr/local/bin/sentinel-audit --help >/dev/null
+TMP_AUD="$(mktemp -d)"
+trap 'rm -rf "$TMP_AUD"' EXIT
+./lite-ai/config/includes.chroot/usr/local/bin/ratan-audit --json --sarif "$TMP_AUD/out.txt" >/dev/null
+python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); s=json.load(open(sys.argv[2])); assert "line_count" in j and s["version"]=="2.1.0"' "$TMP_AUD/out.json" "$TMP_AUD/out.sarif.json"
+cmp -s lite/config/includes.chroot/usr/local/bin/ratan-audit lite-ai/config/includes.chroot/usr/local/bin/ratan-audit
 
 echo "All ratan-os static & script checks PASSED."

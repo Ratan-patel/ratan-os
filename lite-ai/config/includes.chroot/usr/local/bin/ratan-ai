@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+RUNTIME_DIR="${RATAN_AI_RUNTIME_DIR:-/usr/local/lib/ratan-ai}"
+MODEL_FILE="${RATAN_AI_MODEL:-/usr/local/share/ratan-ai/models/Qwen3-4B-Q4_K_M.gguf}"
+HOST="127.0.0.1"
+PORT="${RATAN_AI_PORT:-8080}"
+THREADS="${RATAN_AI_THREADS:-$(nproc 2>/dev/null || echo 2)}"
+CTX_SIZE="${RATAN_AI_CTX:-4096}"
+PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/ratan-ai-server.pid"
+LOG_FILE="${XDG_RUNTIME_DIR:-/tmp}/ratan-ai-server.log"
+
+usage() {
+  cat <<'EOF'
+Ratan AI Assistant (Offline Qwen3-4B via llama.cpp)
+
+Usage:
+  ratan-ai start    Start local llama-server at http://127.0.0.1:8080 (default)
+  ratan-ai cli      Launch interactive offline terminal chat
+  ratan-ai status   Check model checksum and local server status
+  ratan-ai stop     Stop running local llama-server
+  ratan-ai help     Show this help message
+
+Environment:
+  RATAN_AI_PORT     Port on 127.0.0.1 (default: 8080)
+  RATAN_AI_THREADS  CPU threads (default: nproc)
+  RATAN_AI_CTX      Context window tokens (default: 4096)
+EOF
+}
+
+verify_assets() {
+  if [[ ! -x "${RUNTIME_DIR}/llama-server" || ! -x "${RUNTIME_DIR}/llama-cli" ]]; then
+    echo "Missing llama.cpp runtime under ${RUNTIME_DIR}" >&2
+    exit 2
+  fi
+  if [[ ! -f "${MODEL_FILE}" ]]; then
+    echo "Missing model file: ${MODEL_FILE}" >&2
+    exit 3
+  fi
+  if [[ -f "${MODEL_FILE}.sha256" ]]; then
+    (cd "$(dirname "${MODEL_FILE}")" && sha256sum --check --status "$(basename "${MODEL_FILE}").sha256") || {
+      echo "Model SHA-256 verification failed: ${MODEL_FILE}" >&2
+      exit 4
+    }
+  fi
+}
+
+is_running() {
+  if [[ -f "${PID_FILE}" ]]; then
+    local pid
+    pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+cmd_status() {
+  echo "Model : ${MODEL_FILE}"
+  if [[ -f "${MODEL_FILE}" ]]; then
+    echo "Size  : $(stat -c '%s' "${MODEL_FILE}") bytes"
+  else
+    echo "Size  : missing"
+  fi
+  if is_running; then
+    echo "Server: running (PID $(cat "${PID_FILE}")) at http://${HOST}:${PORT}/v1"
+  else
+    echo "Server: stopped"
+  fi
+}
+
+cmd_stop() {
+  if is_running; then
+    local pid
+    pid="$(cat "${PID_FILE}")"
+    kill "${pid}" 2>/dev/null || true
+    rm -f "${PID_FILE}"
+    echo "Stopped ratan-ai server (PID ${pid})."
+  else
+    rm -f "${PID_FILE}"
+    echo "ratan-ai server is not running."
+  fi
+}
+
+cmd_cli() {
+  verify_assets
+  export LD_LIBRARY_PATH="${RUNTIME_DIR}:${LD_LIBRARY_PATH:-}"
+  exec "${RUNTIME_DIR}/llama-cli" \
+    -m "${MODEL_FILE}" \
+    -t "${THREADS}" \
+    -c "${CTX_SIZE}" \
+    --conversation \
+    --no-display-prompt
+}
+
+cmd_start() {
+  verify_assets
+  export LD_LIBRARY_PATH="${RUNTIME_DIR}:${LD_LIBRARY_PATH:-}"
+  if is_running; then
+    echo "Ratan AI already running at http://${HOST}:${PORT}"
+  else
+    echo "Starting offline Qwen3-4B server on http://${HOST}:${PORT} (threads=${THREADS})..."
+    "${RUNTIME_DIR}/llama-server" \
+      -m "${MODEL_FILE}" \
+      --host "${HOST}" \
+      --port "${PORT}" \
+      -t "${THREADS}" \
+      -c "${CTX_SIZE}" \
+      >"${LOG_FILE}" 2>&1 &
+    echo "$!" > "${PID_FILE}"
+    for _ in $(seq 1 30); do
+      if curl -fsS "http://${HOST}:${PORT}/health" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 1
+    done
+  fi
+  echo "Web UI  : http://${HOST}:${PORT}"
+  echo "API     : http://${HOST}:${PORT}/v1"
+  echo "Log     : ${LOG_FILE}"
+  if command -v xdg-open >/dev/null 2>&1 && [[ -n "${DISPLAY:-}" ]]; then
+    xdg-open "http://${HOST}:${PORT}" >/dev/null 2>&1 &
+  fi
+  wait "$(cat "${PID_FILE}")" 2>/dev/null || true
+}
+
+SUBCMD="${1:-start}"
+case "${SUBCMD}" in
+  start) cmd_start ;;
+  cli) cmd_cli ;;
+  status) cmd_status ;;
+  stop) cmd_stop ;;
+  help|-h|--help) usage ;;
+  *)
+    echo "Unknown subcommand: ${SUBCMD}" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

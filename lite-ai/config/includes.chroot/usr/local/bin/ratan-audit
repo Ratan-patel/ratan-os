@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+JSON_MODE=0
+OUT=""
+for arg in "$@"; do
+  case "$arg" in
+    --json) JSON_MODE=1 ;;
+    *) OUT="$arg" ;;
+  esac
+done
+
+OUT="${OUT:-$HOME/ratan-lite-audit-$(date -u +%Y%m%dT%H%M%SZ).txt}"
+mkdir -p "$(dirname "$OUT")"
+
+{
+  echo "Ratan OS Lite Defensive Audit"
+  echo "Generated (UTC): $(date -u --iso-8601=seconds)"
+  echo
+  echo "== Host =="
+  hostnamectl 2>/dev/null || true
+  uname -a
+  echo
+  echo "== Listening sockets =="
+  ss -tulpen 2>/dev/null || true
+  echo
+  echo "== Firewall =="
+  sudo nft list ruleset 2>/dev/null || true
+  sudo ufw status verbose 2>/dev/null || true
+  echo
+  echo "== SSH hardening =="
+  if command -v sshd >/dev/null 2>&1; then
+    sudo sshd -T 2>/dev/null | grep -E '^(permitrootlogin|passwordauthentication|pubkeyauthentication|x11forwarding)' || true
+  elif [[ -f /etc/ssh/sshd_config ]]; then
+    grep -iE '^(PermitRootLogin|PasswordAuthentication|PubkeyAuthentication)' /etc/ssh/sshd_config || true
+  fi
+  echo
+  echo "== SUID/SGID binaries (top 40) =="
+  find /usr/bin /usr/sbin /bin /sbin -xdev -perm /6000 -type f 2>/dev/null | head -n 40 || true
+  echo
+  echo "== Failed systemd units =="
+  systemctl --failed --no-pager 2>/dev/null || true
+  echo
+  echo "== Failed logins (if available) =="
+  sudo journalctl -p warning -b --no-pager 2>/dev/null | tail -n 100 || true
+  echo
+  echo "== Filesystem =="
+  df -hT
+  echo
+  echo "== Package updates =="
+  apt list --upgradable 2>/dev/null || true
+} | tee "$OUT"
+
+if [[ "$JSON_MODE" -eq 1 ]]; then
+  JSON_OUT="${OUT%.txt}.json"
+  python3 - "$OUT" "$JSON_OUT" <<'PY'
+import json, sys
+from pathlib import Path
+
+txt_path, json_path = sys.argv[1], sys.argv[2]
+lines = Path(txt_path).read_text(encoding="utf-8", errors="replace").splitlines()
+summary = {
+    "report_file": txt_path,
+    "line_count": len(lines),
+    "listening_lines": sum(1 for l in lines if l.startswith(("tcp", "udp"))),
+    "upgradable_lines": sum(1 for l in lines if "[upgradable" in l),
+}
+Path(json_path).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+print("JSON summary saved to:", json_path)
+PY
+fi
+
+echo "Audit report saved to: $OUT"

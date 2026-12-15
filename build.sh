@@ -31,6 +31,7 @@ fi
 cp -f /usr/lib/syslinux/modules/bios/*.c32 config/bootloaders/isolinux/
 
 # Purane generated state ko hata kar deterministic configuration se rebuild karein.
+mkdir -p artifacts
 sudo lb clean --purge || true
 ./auto/config
 sudo lb build 2>&1 | tee "artifacts/build.log"
@@ -43,8 +44,10 @@ fi
 
 cp -f "$ISO" artifacts/ratan-os-amd64.iso
 sha256sum artifacts/ratan-os-amd64.iso | tee artifacts/SHA256SUMS
-stat -c 'ISO bytes: %s\nISO MiB: %.1f' artifacts/ratan-os-amd64.iso
-if (( $(stat -c '%s' artifacts/ratan-os-amd64.iso) > 2000000000 )); then
+ISO_BYTES="$(stat -c '%s' artifacts/ratan-os-amd64.iso)"
+printf 'ISO bytes: %s\n' "$ISO_BYTES"
+awk -v bytes="$ISO_BYTES" 'BEGIN { printf "ISO MiB: %.1f\n", bytes / 1024 / 1024 }'
+if (( ISO_BYTES > 2000000000 )); then
   echo "FAIL: ISO 2 GB limit se bada hai." >&2
   exit 4
 fi

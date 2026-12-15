@@ -1,11 +1,11 @@
 # Downloaded AI build inputs and generated live-build state
-.vendor/
-artifacts/
-binary/
-cache/
-chroot/
-local/
-.build/
+/.vendor/
+/artifacts/
+/binary/
+/cache/
+/chroot/
+/local/
+/.build/
 *.iso
 *.zsync.xz
 binary.*

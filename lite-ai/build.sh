@@ -34,6 +34,7 @@ fi
 cp -f /usr/lib/syslinux/modules/bios/*.c32 config/bootloaders/isolinux/
 
 # Purane generated state ko hata kar deterministic configuration se rebuild karein.
+mkdir -p artifacts
 sudo lb clean --purge || true
 ./auto/config
 sudo lb build 2>&1 | tee "artifacts/build.log"

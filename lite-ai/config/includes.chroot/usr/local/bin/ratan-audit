@@ -3,13 +3,15 @@ set -Eeuo pipefail
 
 JSON_MODE=0
 SARIF_MODE=0
+HTML_MODE=0
 OUT=""
 for arg in "$@"; do
   case "$arg" in
     --json) JSON_MODE=1 ;;
     --sarif) SARIF_MODE=1 ;;
+    --html) HTML_MODE=1 ;;
     -h|--help)
-      echo "Usage: ratan-audit [--json] [--sarif] [output.txt]"
+      echo "Usage: ratan-audit [--json] [--sarif] [--html] [output.txt]"
       exit 0
       ;;
     *) OUT="$arg" ;;
@@ -66,25 +68,46 @@ mkdir -p "$(dirname "$OUT")"
 } > "$OUT"
 cat "$OUT"
 
-if [[ "$JSON_MODE" -eq 1 || "$SARIF_MODE" -eq 1 ]]; then
-  python3 - "$OUT" "$JSON_MODE" "$SARIF_MODE" <<'PY'
-import json, sys
+if [[ "$JSON_MODE" -eq 1 || "$SARIF_MODE" -eq 1 || "$HTML_MODE" -eq 1 ]]; then
+  python3 - "$OUT" "$JSON_MODE" "$SARIF_MODE" "$HTML_MODE" <<'PY'
+import html, json, sys
 from pathlib import Path
 
 txt_path = sys.argv[1]
 want_json = sys.argv[2] == "1"
 want_sarif = sys.argv[3] == "1"
+want_html = sys.argv[4] == "1"
 lines = Path(txt_path).read_text(encoding="utf-8", errors="replace").splitlines()
 upgradable = sum(1 for l in lines if "[upgradable" in l)
 listening = sum(1 for l in lines if l.startswith(("tcp", "udp")))
 
+def section_count(header_prefix):
+    in_sec = False
+    cnt = 0
+    for l in lines:
+        if l.startswith("== "):
+            in_sec = l.startswith(header_prefix)
+            continue
+        if in_sec and l.strip():
+            cnt += 1
+    return cnt
+
+world_writable = section_count("== World-writable checks")
+suid_count = section_count("== SUID/SGID binaries")
+score = max(0, 100 - min(world_writable * 15, 45) - min(upgradable * 2, 30))
+
 if want_json:
     json_path = txt_path[:-4] + ".json" if txt_path.endswith(".txt") else txt_path + ".json"
     summary = {
+        "tool": "Ratan OS Defensive Audit",
+        "version": "1.3.1",
         "report_file": txt_path,
         "line_count": len(lines),
         "listening_lines": listening,
         "upgradable_lines": upgradable,
+        "world_writable_count": world_writable,
+        "suid_count": suid_count,
+        "hardening_score": score,
     }
     Path(json_path).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print("JSON summary saved to:", json_path)
@@ -98,16 +121,40 @@ if want_sarif:
             "level": "warning",
             "message": {"text": f"{upgradable} package update(s) available on host."},
         })
+    if world_writable > 0:
+        results.append({
+            "ruleId": "RATAN-OS-WORLD-WRITABLE",
+            "level": "error",
+            "message": {"text": f"{world_writable} world-writable path(s) detected under /usr/local/bin or /etc."},
+        })
     sarif = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
-            "tool": {"driver": {"name": "Ratan OS Defensive Audit", "version": "1.2.0"}},
+            "tool": {"driver": {"name": "Ratan OS Defensive Audit", "version": "1.3.1"}},
             "results": results,
         }],
     }
     Path(sarif_path).write_text(json.dumps(sarif, indent=2) + "\n", encoding="utf-8")
     print("SARIF summary saved to:", sarif_path)
+
+if want_html:
+    html_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".html"
+    doc = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Ratan OS Host Audit Report</title>
+<style>body{{background:#070c14;color:#dce8f2;font-family:system-ui,sans-serif;padding:24px;max-width:960px;margin:auto}}
+h1{{color:#00ffc8}}.grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0}}
+.box{{background:#0f1724;border:1px solid #1e2d44;border-radius:10px;padding:12px}}.box b{{display:block;font-size:22px;color:#00d4ff}}
+pre{{background:#05080f;border:1px solid #1e2d44;border-radius:10px;padding:16px;overflow:auto;font-size:12px;line-height:1.5}}</style>
+</head><body><h1>Ratan OS Defensive Host Audit</h1>
+<div class="grid">
+<div class="box"><span>Hardening Score</span><b>{score}/100</b></div>
+<div class="box"><span>Listening Sockets</span><b>{listening}</b></div>
+<div class="box"><span>Upgradable Pkgs</span><b>{upgradable}</b></div>
+<div class="box"><span>World-Writable</span><b>{world_writable}</b></div>
+</div><pre>{html.escape(chr(10).join(lines))}</pre></body></html>"""
+    Path(html_path).write_text(doc, encoding="utf-8")
+    print("HTML report saved to:", html_path)
 PY
 fi
 

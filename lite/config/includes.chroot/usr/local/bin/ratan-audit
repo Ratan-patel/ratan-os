@@ -5,6 +5,7 @@ JSON_MODE=0
 SARIF_MODE=0
 HTML_MODE=0
 MD_MODE=0
+CSV_MODE=0
 OUT=""
 for arg in "$@"; do
   case "$arg" in
@@ -12,8 +13,9 @@ for arg in "$@"; do
     --sarif) SARIF_MODE=1 ;;
     --html) HTML_MODE=1 ;;
     --markdown|--md) MD_MODE=1 ;;
+    --csv) CSV_MODE=1 ;;
     -h|--help)
-      echo "Usage: ratan-audit [--json] [--sarif] [--html] [--markdown] [output.txt]"
+      echo "Usage: ratan-audit [--json] [--sarif] [--html] [--markdown] [--csv] [output.txt]"
       exit 0
       ;;
     *) OUT="$arg" ;;
@@ -70,9 +72,9 @@ mkdir -p "$(dirname "$OUT")"
 } > "$OUT"
 cat "$OUT"
 
-if [[ "$JSON_MODE" -eq 1 || "$SARIF_MODE" -eq 1 || "$HTML_MODE" -eq 1 || "$MD_MODE" -eq 1 ]]; then
-  python3 - "$OUT" "$JSON_MODE" "$SARIF_MODE" "$HTML_MODE" "$MD_MODE" <<'PY'
-import html, json, re, sys
+if [[ "$JSON_MODE" -eq 1 || "$SARIF_MODE" -eq 1 || "$HTML_MODE" -eq 1 || "$MD_MODE" -eq 1 || "$CSV_MODE" -eq 1 ]]; then
+  python3 - "$OUT" "$JSON_MODE" "$SARIF_MODE" "$HTML_MODE" "$MD_MODE" "$CSV_MODE" <<'PY'
+import csv, html, json, re, sys
 from pathlib import Path
 
 txt_path = sys.argv[1]
@@ -80,6 +82,7 @@ want_json = sys.argv[2] == "1"
 want_sarif = sys.argv[3] == "1"
 want_html = sys.argv[4] == "1"
 want_md = sys.argv[5] == "1"
+want_csv = sys.argv[6] == "1"
 lines = Path(txt_path).read_text(encoding="utf-8", errors="replace").splitlines()
 upgradable = sum(1 for l in lines if "[upgradable" in l)
 listening = sum(1 for l in lines if l.startswith(("tcp", "udp")))
@@ -116,7 +119,7 @@ if want_json:
     json_path = txt_path[:-4] + ".json" if txt_path.endswith(".txt") else txt_path + ".json"
     summary = {
         "tool": "Ratan OS Defensive Audit",
-        "version": "1.4.0",
+        "version": "1.4.1",
         "report_file": txt_path,
         "line_count": len(lines),
         "listening_lines": listening,
@@ -155,7 +158,7 @@ if want_sarif:
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
-            "tool": {"driver": {"name": "Ratan OS Defensive Audit", "version": "1.4.0"}},
+            "tool": {"driver": {"name": "Ratan OS Defensive Audit", "version": "1.4.1"}},
             "results": results,
         }],
     }
@@ -174,7 +177,7 @@ if want_md:
     if not recs:
         recs.append("- No critical baseline gaps flagged; continue regular patching and audit reviews.")
     md = "\n".join([
-        "# Ratan OS v1.4.0 — Defensive Host Audit Report",
+        "# Ratan OS v1.4.1 — Defensive Host Audit Report",
         "",
         "| Metric | Value |",
         "| --- | --- |",
@@ -195,15 +198,30 @@ if want_md:
     Path(md_path).write_text(md, encoding="utf-8")
     print("Markdown report saved to:", md_path)
 
+if want_csv:
+    csv_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".csv"
+    with open(csv_path, "w", encoding="utf-8", newline="") as cf:
+        w = csv.writer(cf)
+        w.writerow(["metric", "value"])
+        w.writerow(["version", "1.4.1"])
+        w.writerow(["hardening_score", score])
+        w.writerow(["listening_lines", listening])
+        w.writerow(["upgradable_lines", upgradable])
+        w.writerow(["world_writable_count", world_writable])
+        w.writerow(["suid_count", suid_count])
+        w.writerow(["sysctl_hardened_count", sysctl_hardened])
+        w.writerow(["ssh_root_login_enabled", ssh_root_open])
+    print("CSV summary saved to:", csv_path)
+
 if want_html:
     html_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".html"
     doc = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<title>Ratan OS v1.4.0 Host Audit Report</title>
+<title>Ratan OS v1.4.1 Host Audit Report</title>
 <style>body{{background:#070c14;color:#dce8f2;font-family:system-ui,sans-serif;padding:24px;max-width:960px;margin:auto}}
 h1{{color:#00ffc8}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:18px 0}}
 .box{{background:#0f1724;border:1px solid #1e2d44;border-radius:10px;padding:12px}}.box b{{display:block;font-size:22px;color:#00d4ff}}
 pre{{background:#05080f;border:1px solid #1e2d44;border-radius:10px;padding:16px;overflow:auto;font-size:12px;line-height:1.5}}</style>
-</head><body><h1>Ratan OS v1.4.0 Defensive Host Audit</h1>
+</head><body><h1>Ratan OS v1.4.1 Defensive Host Audit</h1>
 <div class="grid">
 <div class="box"><span>Hardening Score</span><b>{score}/100</b></div>
 <div class="box"><span>Listening Sockets</span><b>{listening}</b></div>

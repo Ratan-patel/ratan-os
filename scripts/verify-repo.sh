@@ -29,8 +29,13 @@ echo "Testing offline ratan-collections, ratan-ai, and audit scripts..."
 ./config/includes.chroot/usr/local/bin/sentinel-audit --help >/dev/null
 TMP_AUD="$(mktemp -d)"
 trap 'rm -rf "$TMP_AUD"' EXIT
-./lite-ai/config/includes.chroot/usr/local/bin/ratan-audit --json --sarif --html --markdown "$TMP_AUD/out.txt" >/dev/null
-python3 -c 'import json,os,sys; j=json.load(open(sys.argv[1])); s=json.load(open(sys.argv[2])); assert j["version"]=="1.4.0" and "sysctl_hardened_count" in j and "hardening_score" in j and s["version"]=="2.1.0" and os.path.isfile(sys.argv[3]) and os.path.isfile(sys.argv[4])' "$TMP_AUD/out.json" "$TMP_AUD/out.sarif.json" "$TMP_AUD/out.html" "$TMP_AUD/out.md"
+./lite-ai/config/includes.chroot/usr/local/bin/ratan-audit --json --sarif --html --markdown --csv "$TMP_AUD/out.txt" >/dev/null
+python3 -c 'import json,os,sys; j=json.load(open(sys.argv[1])); s=json.load(open(sys.argv[2])); assert j["version"]=="1.4.1" and "sysctl_hardened_count" in j and "hardening_score" in j and s["version"]=="2.1.0" and os.path.isfile(sys.argv[3]) and os.path.isfile(sys.argv[4]) and os.path.isfile(sys.argv[5])' "$TMP_AUD/out.json" "$TMP_AUD/out.sarif.json" "$TMP_AUD/out.html" "$TMP_AUD/out.md" "$TMP_AUD/out.csv"
 cmp -s lite/config/includes.chroot/usr/local/bin/ratan-audit lite-ai/config/includes.chroot/usr/local/bin/ratan-audit
+
+echo "Testing pure-Python ISO 9660 + Joliet builder round-trip..."
+mkdir -p "$TMP_AUD/iso_src/sub"
+echo "ratan-os-iso-ok" > "$TMP_AUD/iso_src/sub/readme-long-name.txt"
+python3 scripts/build_data_iso.py "$TMP_AUD/iso_src" "$TMP_AUD/test.iso" --volume-id "RATAN_TEST" --verify >/dev/null
 
 echo "All ratan-os static & script checks PASSED."

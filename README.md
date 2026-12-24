@@ -54,6 +54,7 @@ SQLMap, Gobuster, FFUF and similar tools are intended only for approved targets 
 - [Ratan OS source repository](https://github.com/Ratan-patel/ratan-os)
 - [Ratan OS Lite AI source configuration](https://github.com/Ratan-patel/ratan-os/tree/main/lite-ai)
 - [Ratan Patel website](https://ratan-patel.github.io/)
+- [Swastik Equator — Enterprise Cybersecurity & AI Defense](https://ratan-patel.vercel.app/swastik-equator/) ([GitHub](https://github.com/Ratan-patel/swastik-equator))
 - [RatanSec Ethical Hacking Academy (4 Tracks, Live Labs & Dark-Web CTI)](https://ratan-patel.github.io/academy.html) · [Theory Library](https://ratan-patel.github.io/theory.html) · [Master’s RS-MS 600](https://ratan-patel.github.io/masters-curriculum.html)
 - [Terms, privacy, refunds and acceptable use](https://ratan-patel.github.io/acceptable-use.html)
 

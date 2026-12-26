@@ -29,8 +29,8 @@ echo "Testing offline ratan-collections, ratan-ai, and audit scripts..."
 ./config/includes.chroot/usr/local/bin/sentinel-audit --help >/dev/null
 TMP_AUD="$(mktemp -d)"
 trap 'rm -rf "$TMP_AUD"' EXIT
-./lite-ai/config/includes.chroot/usr/local/bin/ratan-audit --json --sarif --html --markdown --csv "$TMP_AUD/out.txt" >/dev/null
-python3 -c 'import json,os,sys; j=json.load(open(sys.argv[1])); s=json.load(open(sys.argv[2])); assert j["version"]=="1.4.1" and "sysctl_hardened_count" in j and "hardening_score" in j and s["version"]=="2.1.0" and os.path.isfile(sys.argv[3]) and os.path.isfile(sys.argv[4]) and os.path.isfile(sys.argv[5])' "$TMP_AUD/out.json" "$TMP_AUD/out.sarif.json" "$TMP_AUD/out.html" "$TMP_AUD/out.md" "$TMP_AUD/out.csv"
+./lite-ai/config/includes.chroot/usr/local/bin/ratan-audit --json --sarif --html --markdown --csv --cbom "$TMP_AUD/out.txt" >/dev/null
+python3 -c 'import json,os,sys; j=json.load(open(sys.argv[1])); s=json.load(open(sys.argv[2])); c=json.load(open(sys.argv[6])); assert j["version"]=="1.5.0" and "pqc_ssh_kex_available" in j and "sysctl_hardened_count" in j and "hardening_score" in j and s["version"]=="2.1.0" and c["bomFormat"]=="CycloneDX" and c["specVersion"]=="1.6" and os.path.isfile(sys.argv[3]) and os.path.isfile(sys.argv[4]) and os.path.isfile(sys.argv[5])' "$TMP_AUD/out.json" "$TMP_AUD/out.sarif.json" "$TMP_AUD/out.html" "$TMP_AUD/out.md" "$TMP_AUD/out.csv" "$TMP_AUD/out.cbom.json"
 cmp -s lite/config/includes.chroot/usr/local/bin/ratan-audit lite-ai/config/includes.chroot/usr/local/bin/ratan-audit
 
 echo "Testing pure-Python ISO 9660 + Joliet builder round-trip..."

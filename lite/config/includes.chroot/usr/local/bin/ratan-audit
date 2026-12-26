@@ -6,6 +6,7 @@ SARIF_MODE=0
 HTML_MODE=0
 MD_MODE=0
 CSV_MODE=0
+CBOM_MODE=0
 OUT=""
 for arg in "$@"; do
   case "$arg" in
@@ -14,8 +15,9 @@ for arg in "$@"; do
     --html) HTML_MODE=1 ;;
     --markdown|--md) MD_MODE=1 ;;
     --csv) CSV_MODE=1 ;;
+    --cbom) CBOM_MODE=1 ;;
     -h|--help)
-      echo "Usage: ratan-audit [--json] [--sarif] [--html] [--markdown] [--csv] [output.txt]"
+      echo "Usage: ratan-audit [--json] [--sarif] [--html] [--markdown] [--csv] [--cbom] [output.txt]"
       exit 0
       ;;
     *) OUT="$arg" ;;
@@ -67,14 +69,22 @@ mkdir -p "$(dirname "$OUT")"
   echo "== Filesystem =="
   df -hT
   echo
+  echo "== Crypto / PQC readiness (OpenSSL & OpenSSH) =="
+  openssl version 2>/dev/null || echo "openssl = (unavailable)"
+  ssh -V 2>&1 || echo "ssh = (unavailable)"
+  if command -v ssh >/dev/null 2>&1; then
+    ssh -Q kex 2>/dev/null | grep -iE 'mlkem|sntrup|curve25519' | head -n 8 || true
+  fi
+  echo
   echo "== Package updates =="
   apt list --upgradable 2>/dev/null || true
 } > "$OUT"
 cat "$OUT"
 
-if [[ "$JSON_MODE" -eq 1 || "$SARIF_MODE" -eq 1 || "$HTML_MODE" -eq 1 || "$MD_MODE" -eq 1 || "$CSV_MODE" -eq 1 ]]; then
-  python3 - "$OUT" "$JSON_MODE" "$SARIF_MODE" "$HTML_MODE" "$MD_MODE" "$CSV_MODE" <<'PY'
+if [[ "$JSON_MODE" -eq 1 || "$SARIF_MODE" -eq 1 || "$HTML_MODE" -eq 1 || "$MD_MODE" -eq 1 || "$CSV_MODE" -eq 1 || "$CBOM_MODE" -eq 1 ]]; then
+  python3 - "$OUT" "$JSON_MODE" "$SARIF_MODE" "$HTML_MODE" "$MD_MODE" "$CSV_MODE" "$CBOM_MODE" <<'PY'
 import csv, html, json, re, sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 txt_path = sys.argv[1]
@@ -83,6 +93,7 @@ want_sarif = sys.argv[3] == "1"
 want_html = sys.argv[4] == "1"
 want_md = sys.argv[5] == "1"
 want_csv = sys.argv[6] == "1"
+want_cbom = sys.argv[7] == "1"
 lines = Path(txt_path).read_text(encoding="utf-8", errors="replace").splitlines()
 upgradable = sum(1 for l in lines if "[upgradable" in l)
 listening = sum(1 for l in lines if l.startswith(("tcp", "udp")))
@@ -117,9 +128,11 @@ score = max(
 
 if want_json:
     json_path = txt_path[:-4] + ".json" if txt_path.endswith(".txt") else txt_path + ".json"
+    crypto_rows = section_lines("== Crypto / PQC readiness")
+    pqc_kex = any(re.search(r"mlkem|sntrup761", r, re.I) for r in crypto_rows)
     summary = {
         "tool": "Ratan OS Defensive Audit",
-        "version": "1.4.1",
+        "version": "1.5.0",
         "report_file": txt_path,
         "line_count": len(lines),
         "listening_lines": listening,
@@ -128,10 +141,40 @@ if want_json:
         "suid_count": suid_count,
         "sysctl_hardened_count": sysctl_hardened,
         "ssh_root_login_enabled": ssh_root_open,
+        "pqc_ssh_kex_available": pqc_kex,
         "hardening_score": score,
     }
     Path(json_path).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print("JSON summary saved to:", json_path)
+
+if want_cbom:
+    cbom_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".cbom.json"
+    crypto_rows = section_lines("== Crypto / PQC readiness")
+    comps = []
+    for idx, row in enumerate(crypto_rows[:20], start=1):
+        is_pqc = bool(re.search(r"mlkem|sntrup|ml-?dsa", row, re.I))
+        comps.append({
+            "type": "cryptographic-asset",
+            "bom-ref": f"host-crypto-{idx}",
+            "name": row[:120],
+            "cryptoProperties": {
+                "assetType": "protocol" if "kex" in row.lower() or "ssh" in row.lower() or "mlkem" in row.lower() else "library",
+                "algorithmProperties": {"nistQuantumSecurityLevel": 3 if is_pqc else 0},
+            },
+            "properties": [{"name": "ratan-os:pqc-capable", "value": str(is_pqc).lower()}],
+        })
+    cbom = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "metadata": {
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "tools": {"components": [{"type": "application", "name": "ratan-audit", "version": "1.5.0"}]},
+        },
+        "components": comps,
+    }
+    Path(cbom_path).write_text(json.dumps(cbom, indent=2) + "\n", encoding="utf-8")
+    print("CycloneDX 1.6 CBOM saved to:", cbom_path)
 
 if want_sarif:
     sarif_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".sarif.json"

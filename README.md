@@ -61,3 +61,8 @@ SQLMap, Gobuster, FFUF and similar tools are intended only for approved targets 
 ## License and attribution
 
 Ratan OS build configuration and documentation are published in this repository. Third-party components retain their original licenses. The bundled Qwen3 model is distributed under its applicable Apache-2.0 terms; review the release documentation and upstream notices before redistribution.
+
+## v1.6.0 Security Upgrades
+- Unified `ratan-audit` version reporting to `1.6.0` (with `--version`) across JSON, SARIF 2.1.0, CycloneDX 1.6 CBOM, CSV, Markdown, and HTML outputs.
+- Added `PermitEmptyPasswords`, `X11Forwarding`, `MaxAuthTries` SSH checks and `external_listening_count` socket posture metrics.
+- Added GitHub Actions CI workflow (`.github/workflows/ci.yml`).

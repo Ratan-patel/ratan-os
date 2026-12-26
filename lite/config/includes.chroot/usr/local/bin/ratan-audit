@@ -16,8 +16,12 @@ for arg in "$@"; do
     --markdown|--md) MD_MODE=1 ;;
     --csv) CSV_MODE=1 ;;
     --cbom) CBOM_MODE=1 ;;
+    --version)
+      echo "ratan-audit 1.6.0"
+      exit 0
+      ;;
     -h|--help)
-      echo "Usage: ratan-audit [--json] [--sarif] [--html] [--markdown] [--csv] [--cbom] [output.txt]"
+      echo "Usage: ratan-audit [--version] [--json] [--sarif] [--html] [--markdown] [--csv] [--cbom] [output.txt]"
       exit 0
       ;;
     *) OUT="$arg" ;;
@@ -44,7 +48,7 @@ mkdir -p "$(dirname "$OUT")"
   echo
   echo "== SSH hardening =="
   if command -v sshd >/dev/null 2>&1; then
-    sudo sshd -T 2>/dev/null | grep -E '^(permitrootlogin|passwordauthentication|pubkeyauthentication|x11forwarding)' || true
+    sudo sshd -T 2>/dev/null | grep -E '^(permitrootlogin|passwordauthentication|pubkeyauthentication|x11forwarding|permitemptypasswords|maxauthtries)' || true
   elif [[ -f /etc/ssh/sshd_config ]]; then
     grep -iE '^(PermitRootLogin|PasswordAuthentication|PubkeyAuthentication)' /etc/ssh/sshd_config || true
   fi
@@ -118,12 +122,17 @@ sysctl_hardened = sum(
 )
 ssh_rows = section_lines("== SSH hardening")
 ssh_root_open = any(re.match(r"^permitrootlogin\s+yes$", r, re.I) for r in ssh_rows)
+ssh_empty_pw = any(re.match(r"^permitemptypasswords\s+yes$", r, re.I) for r in ssh_rows)
+ssh_x11 = any(re.match(r"^x11forwarding\s+yes$", r, re.I) for r in ssh_rows)
+external_listening = sum(1 for l in lines if l.startswith(("tcp", "udp")) and not any(lb in l for lb in ("127.0.0.1:", "[::1]:", "127.0.0.53:")))
 score = max(
     0,
     100
     - min(world_writable * 15, 45)
     - min(upgradable * 2, 30)
-    - (15 if ssh_root_open else 0),
+    - (15 if ssh_root_open else 0)
+    - (20 if ssh_empty_pw else 0)
+    - (5 if ssh_x11 else 0),
 )
 
 if want_json:
@@ -132,7 +141,7 @@ if want_json:
     pqc_kex = any(re.search(r"mlkem|sntrup761", r, re.I) for r in crypto_rows)
     summary = {
         "tool": "Ratan OS Defensive Audit",
-        "version": "1.5.0",
+        "version": "1.6.0",
         "report_file": txt_path,
         "line_count": len(lines),
         "listening_lines": listening,
@@ -141,6 +150,9 @@ if want_json:
         "suid_count": suid_count,
         "sysctl_hardened_count": sysctl_hardened,
         "ssh_root_login_enabled": ssh_root_open,
+        "ssh_empty_passwords_enabled": ssh_empty_pw,
+        "ssh_x11_forwarding_enabled": ssh_x11,
+        "external_listening_count": external_listening,
         "pqc_ssh_kex_available": pqc_kex,
         "hardening_score": score,
     }
@@ -169,7 +181,7 @@ if want_cbom:
         "version": 1,
         "metadata": {
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "tools": {"components": [{"type": "application", "name": "ratan-audit", "version": "1.5.0"}]},
+            "tools": {"components": [{"type": "application", "name": "ratan-audit", "version": "1.6.0"}]},
         },
         "components": comps,
     }
@@ -197,11 +209,23 @@ if want_sarif:
             "level": "error",
             "message": {"text": "SSH PermitRootLogin is enabled (set PermitRootLogin no)."},
         })
+    if ssh_empty_pw:
+        results.append({
+            "ruleId": "RATAN-OS-SSH-EMPTY-PW",
+            "level": "error",
+            "message": {"text": "SSH PermitEmptyPasswords is enabled (set PermitEmptyPasswords no)."},
+        })
+    if ssh_x11:
+        results.append({
+            "ruleId": "RATAN-OS-SSH-X11",
+            "level": "warning",
+            "message": {"text": "SSH X11Forwarding is enabled (set X11Forwarding no unless required)."},
+        })
     sarif = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
-            "tool": {"driver": {"name": "Ratan OS Defensive Audit", "version": "1.4.1"}},
+            "tool": {"driver": {"name": "Ratan OS Defensive Audit", "version": "1.6.0"}},
             "results": results,
         }],
     }
@@ -220,7 +244,7 @@ if want_md:
     if not recs:
         recs.append("- No critical baseline gaps flagged; continue regular patching and audit reviews.")
     md = "\n".join([
-        "# Ratan OS v1.4.1 — Defensive Host Audit Report",
+        "# Ratan OS v1.6.0 — Defensive Host Audit Report",
         "",
         "| Metric | Value |",
         "| --- | --- |",
@@ -246,7 +270,7 @@ if want_csv:
     with open(csv_path, "w", encoding="utf-8", newline="") as cf:
         w = csv.writer(cf)
         w.writerow(["metric", "value"])
-        w.writerow(["version", "1.4.1"])
+        w.writerow(["version", "1.6.0"])
         w.writerow(["hardening_score", score])
         w.writerow(["listening_lines", listening])
         w.writerow(["upgradable_lines", upgradable])
@@ -254,17 +278,20 @@ if want_csv:
         w.writerow(["suid_count", suid_count])
         w.writerow(["sysctl_hardened_count", sysctl_hardened])
         w.writerow(["ssh_root_login_enabled", ssh_root_open])
+        w.writerow(["ssh_empty_passwords_enabled", ssh_empty_pw])
+        w.writerow(["ssh_x11_forwarding_enabled", ssh_x11])
+        w.writerow(["external_listening_count", external_listening])
     print("CSV summary saved to:", csv_path)
 
 if want_html:
     html_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".html"
     doc = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<title>Ratan OS v1.4.1 Host Audit Report</title>
+<title>Ratan OS v1.6.0 Host Audit Report</title>
 <style>body{{background:#070c14;color:#dce8f2;font-family:system-ui,sans-serif;padding:24px;max-width:960px;margin:auto}}
 h1{{color:#00ffc8}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:18px 0}}
 .box{{background:#0f1724;border:1px solid #1e2d44;border-radius:10px;padding:12px}}.box b{{display:block;font-size:22px;color:#00d4ff}}
 pre{{background:#05080f;border:1px solid #1e2d44;border-radius:10px;padding:16px;overflow:auto;font-size:12px;line-height:1.5}}</style>
-</head><body><h1>Ratan OS v1.4.1 Defensive Host Audit</h1>
+</head><body><h1>Ratan OS v1.6.0 Defensive Host Audit</h1>
 <div class="grid">
 <div class="box"><span>Hardening Score</span><b>{score}/100</b></div>
 <div class="box"><span>Listening Sockets</span><b>{listening}</b></div>

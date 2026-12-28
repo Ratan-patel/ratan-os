@@ -115,9 +115,9 @@ openssl-sig: HMAC @ default
             self.assertEqual(summary["hardening_score"], 100)
 
             cbom = json.loads(out["cbom"].read_text(encoding="utf-8"))
-            self.assertEqual(cbom["$schema"], "http://cyclonedx.org/schema/bom-1.6.schema.json")
+            self.assertEqual(cbom["$schema"], "http://cyclonedx.org/schema/bom-1.7.schema.json")
             self.assertEqual(cbom["bomFormat"], "CycloneDX")
-            self.assertEqual(cbom["specVersion"], "1.6")
+            self.assertEqual(cbom["specVersion"], "1.7")
             self.assertTrue(cbom["serialNumber"].startswith("urn:uuid:"))
             uuid.UUID(cbom["serialNumber"].removeprefix("urn:uuid:"))
 

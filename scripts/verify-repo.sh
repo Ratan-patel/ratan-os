@@ -68,8 +68,8 @@ set -e
 
 TMP_AUD="$(mktemp -d)"
 trap 'rm -rf "$TMP_AUD"' EXIT
-./lite-ai/config/includes.chroot/usr/local/bin/ratan-audit --json --sarif --html --markdown --csv --cbom "$TMP_AUD/out.txt" >/dev/null
-python3 - "$TMP_AUD/out.json" "$TMP_AUD/out.sarif.json" "$TMP_AUD/out.html" "$TMP_AUD/out.md" "$TMP_AUD/out.csv" "$TMP_AUD/out.cbom.json" <<'PY'
+./lite-ai/config/includes.chroot/usr/local/bin/ratan-audit --json --sarif --html --markdown --csv --cbom --sbom "$TMP_AUD/out.txt" >/dev/null
+python3 - "$TMP_AUD/out.json" "$TMP_AUD/out.sarif.json" "$TMP_AUD/out.html" "$TMP_AUD/out.md" "$TMP_AUD/out.csv" "$TMP_AUD/out.cbom.json" "$TMP_AUD/out.sbom.json" <<'PY'
 import json
 import os
 import sys
@@ -78,6 +78,7 @@ j = json.load(open(sys.argv[1], encoding="utf-8"))
 s = json.load(open(sys.argv[2], encoding="utf-8"))
 html_txt = open(sys.argv[3], encoding="utf-8").read()
 c = json.load(open(sys.argv[6], encoding="utf-8"))
+b = json.load(open(sys.argv[7], encoding="utf-8"))
 
 assert j["version"] == "1.7.0"
 for key in (
@@ -101,9 +102,11 @@ for r in s["runs"][0]["results"]:
     assert r["ruleId"] in rule_ids
     assert len(r["locations"]) >= 1
 
-assert c["$schema"] == "http://cyclonedx.org/schema/bom-1.6.schema.json"
+assert c["$schema"] == "http://cyclonedx.org/schema/bom-1.7.schema.json"
 assert c["bomFormat"] == "CycloneDX"
-assert c["specVersion"] == "1.6"
+assert c["specVersion"] == "1.7"
+assert b["bomFormat"] == "CycloneDX" and b["specVersion"] == "1.7" and b["serialNumber"].startswith("urn:uuid:")
+assert "mitreAttack" in s["runs"][0]["properties"]
 assert c["serialNumber"].startswith("urn:uuid:")
 valid_asset_types = {"algorithm", "certificate", "protocol", "related-crypto-material"}
 for comp in c["components"]:

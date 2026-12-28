@@ -22,6 +22,7 @@ HTML_MODE=0
 MD_MODE=0
 CSV_MODE=0
 CBOM_MODE=0
+SBOM_MODE=0
 OUT=""
 END_OF_OPTS=0
 
@@ -36,6 +37,7 @@ while [[ $# -gt 0 ]]; do
       --markdown|--md) MD_MODE=1; continue ;;
       --csv) CSV_MODE=1; continue ;;
       --cbom) CBOM_MODE=1; continue ;;
+      --sbom) SBOM_MODE=1; continue ;;
       --version)
         echo "ratan-audit 1.7.0"
         exit 0
@@ -167,7 +169,7 @@ collect_capped_find() {
   fi
   echo
   echo "== Kernel sysctl posture =="
-  for key in kernel.kptr_restrict kernel.dmesg_restrict net.ipv4.tcp_syncookies net.ipv4.conf.all.accept_redirects fs.protected_symlinks; do
+  for key in kernel.kptr_restrict kernel.dmesg_restrict kernel.unprivileged_bpf_disabled kernel.yama.ptrace_scope net.ipv4.tcp_syncookies net.ipv4.conf.all.accept_redirects net.ipv4.conf.all.rp_filter fs.protected_symlinks fs.suid_dumpable; do
     if val="$(sysctl -n "$key" 2>/dev/null)" && [[ -n "$val" ]]; then
       printf '%s = %s\n' "$key" "$val"
     else
@@ -247,13 +249,14 @@ collect_capped_find() {
 } > "$OUT"
 cat "$OUT"
 
-if [[ "$JSON_MODE" -eq 1 || "$SARIF_MODE" -eq 1 || "$HTML_MODE" -eq 1 || "$MD_MODE" -eq 1 || "$CSV_MODE" -eq 1 || "$CBOM_MODE" -eq 1 ]]; then
-  python3 - "$OUT" "$JSON_MODE" "$SARIF_MODE" "$HTML_MODE" "$MD_MODE" "$CSV_MODE" "$CBOM_MODE" <<'PY'
+if [[ "$JSON_MODE" -eq 1 || "$SARIF_MODE" -eq 1 || "$HTML_MODE" -eq 1 || "$MD_MODE" -eq 1 || "$CSV_MODE" -eq 1 || "$CBOM_MODE" -eq 1 || "$SBOM_MODE" -eq 1 ]]; then
+  python3 - "$OUT" "$JSON_MODE" "$SARIF_MODE" "$HTML_MODE" "$MD_MODE" "$CSV_MODE" "$CBOM_MODE" "$SBOM_MODE" <<'PY'
 import csv
 import html
 import ipaddress
 import json
 import re
+import subprocess
 import sys
 import urllib.parse
 import uuid
@@ -267,7 +270,7 @@ PQC_SSH_EXACT = {
     "sntrup761x25519-sha512@openssh.com",
 }
 PQC_OSSL_RE = re.compile(
-    r"(?<![a-z0-9])(x25519mlkem768|ml-?kem(?:-(?:512|768|1024))?|ml-?dsa(?:-(?:44|65|87))?)(?![a-z0-9])",
+    r"(?<![a-z0-9])(x25519mlkem768|ml-?kem(?:-(?:512|768|1024))?|ml-?dsa|slh-?dsa(?:-(?:44|65|87))?)(?![a-z0-9])",
     re.I,
 )
 MAC_RE = re.compile(r"(?<![a-z0-9])(hmac|cmac|poly1305|siphash)(?![a-z0-9])", re.I)
@@ -279,6 +282,7 @@ want_html = sys.argv[4] == "1"
 want_md = sys.argv[5] == "1"
 want_csv = sys.argv[6] == "1"
 want_cbom = sys.argv[7] == "1"
+want_sbom = len(sys.argv) > 8 and sys.argv[8] == "1"
 
 lines = Path(txt_path).read_text(encoding="utf-8", errors="replace").splitlines()
 
@@ -706,9 +710,9 @@ if want_cbom:
         })
 
     cbom = {
-        "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+        "$schema": "http://cyclonedx.org/schema/bom-1.7.schema.json",
         "bomFormat": "CycloneDX",
-        "specVersion": "1.6",
+        "specVersion": "1.7",
         "serialNumber": f"urn:uuid:{uuid.uuid4()}",
         "version": 1,
         "metadata": {
@@ -718,7 +722,43 @@ if want_cbom:
         "components": comps,
     }
     Path(cbom_path).write_text(json.dumps(cbom, indent=2) + "\n", encoding="utf-8")
-    print("CycloneDX 1.6 CBOM saved to:", cbom_path)
+    print("CycloneDX 1.7 CBOM saved to:", cbom_path)
+
+if want_sbom:
+    sbom_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".sbom.json"
+    pkgs = []
+    try:
+        dpkg_out = subprocess.check_output(
+            ["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\n"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        for line in dpkg_out.splitlines()[:250]:
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0]:
+                arch = parts[2] if len(parts) >= 3 and parts[2] else "all"
+                pkgs.append({
+                    "type": "library",
+                    "name": parts[0],
+                    "version": parts[1],
+                    "purl": f"pkg:deb/debian/{parts[0]}@{parts[1]}?arch={arch}",
+                })
+    except Exception:
+        pass
+    sbom = {
+        "$schema": "http://cyclonedx.org/schema/bom-1.7.schema.json",
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.7",
+        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+        "version": 1,
+        "metadata": {
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "tools": {"components": [{"type": "application", "name": "ratan-audit", "version": "1.7.0"}]},
+        },
+        "components": pkgs,
+    }
+    Path(sbom_path).write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+    print("CycloneDX 1.7 SBOM saved to:", sbom_path)
 
 if want_sarif:
     sarif_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".sarif.json"
@@ -907,6 +947,10 @@ if want_sarif:
                     "version": VERSION,
                     "rules": rules_array,
                 }
+            },
+            "properties": {
+                "mitreAttack": "v20 (Stealth TA0005 / Defense Impairment TA0112)",
+                "euCraArticle14": "24h early warning / 72h notification if actively exploited",
             },
             "results": results,
         }],

@@ -20,3 +20,14 @@ Tool Collections are for explicitly authorized, rate-limited assessment and defe
 ## Quick launcher
 
 The live session will include the `ratan-collections` command and a desktop launcher. It prints the curated collections and starts no network activity by itself.
+
+## Optional 2026 Authorized Companion Stack
+
+When additional storage and explicit Rules of Engagement (RoE) allow, operators commonly install these upstream open-source tools on top of Ratan OS:
+
+| Domain | Tools | Standards alignment |
+|---|---|---|
+| **SAST & IaC** | `opengrep`, `checkov`, `kubescape` | OWASP Top 10:2025, ASVS 5.0, SARIF 2.1.0 |
+| **Supply Chain & BOM** | `syft`, `grype`, `trivy`, `osv-scanner`, `cosign`, `slsa-verifier`, `scorecard` | CycloneDX 1.7 SBOM/CBOM, OpenVEX v0.2.0, SLSA v1.2, EU CRA Art. 14 |
+| **Web, TLS & Recon** | `caido`, `nuclei` v3, `naabu`, `tlsx`, `alterx`, `interactsh-client` | Authorized RoE-gated assessment, hybrid PQC TLS checks |
+| **AD / AI / Detection** | `bloodhound-ce`, `garak`, `promptfoo`, `sigma-cli` | MITRE ATT&CK v20 (`TA0005` / `TA0112`), MITRE ATLAS, OWASP ASI01–ASI10 |

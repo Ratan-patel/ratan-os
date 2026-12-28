@@ -1,5 +1,20 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+umask 077
+
+run_priv() {
+  if [[ "${EUID}" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -n "$@"
+  else
+    return 1
+  fi
+}
+
+usage() {
+  echo "Usage: ratan-audit [--version] [--json] [--sarif] [--html] [--markdown] [--csv] [--cbom] [--] [output.txt]"
+}
 
 JSON_MODE=0
 SARIF_MODE=0
@@ -8,31 +23,100 @@ MD_MODE=0
 CSV_MODE=0
 CBOM_MODE=0
 OUT=""
-for arg in "$@"; do
-  case "$arg" in
-    --json) JSON_MODE=1 ;;
-    --sarif) SARIF_MODE=1 ;;
-    --html) HTML_MODE=1 ;;
-    --markdown|--md) MD_MODE=1 ;;
-    --csv) CSV_MODE=1 ;;
-    --cbom) CBOM_MODE=1 ;;
-    --version)
-      echo "ratan-audit 1.6.0"
-      exit 0
-      ;;
-    -h|--help)
-      echo "Usage: ratan-audit [--version] [--json] [--sarif] [--html] [--markdown] [--csv] [--cbom] [output.txt]"
-      exit 0
-      ;;
-    *) OUT="$arg" ;;
-  esac
+END_OF_OPTS=0
+
+while [[ $# -gt 0 ]]; do
+  arg="$1"
+  shift
+  if [[ "$END_OF_OPTS" -eq 0 ]]; then
+    case "$arg" in
+      --json) JSON_MODE=1; continue ;;
+      --sarif) SARIF_MODE=1; continue ;;
+      --html) HTML_MODE=1; continue ;;
+      --markdown|--md) MD_MODE=1; continue ;;
+      --csv) CSV_MODE=1; continue ;;
+      --cbom) CBOM_MODE=1; continue ;;
+      --version)
+        echo "ratan-audit 1.7.0"
+        exit 0
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        END_OF_OPTS=1
+        continue
+        ;;
+      -*)
+        echo "Unknown option: $arg" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+  fi
+  if [[ -n "$OUT" ]]; then
+    echo "Unexpected extra argument: $arg" >&2
+    usage >&2
+    exit 2
+  fi
+  OUT="$arg"
 done
 
 OUT="${OUT:-$HOME/ratan-lite-audit-$(date -u +%Y%m%dT%H%M%SZ).txt}"
 mkdir -p "$(dirname "$OUT")"
 
+collect_sshd_files() {
+  local files=()
+  local f
+  shopt -s nullglob
+  for f in /etc/ssh/sshd_config.d/*.conf; do
+    [[ -r "$f" ]] && files+=("$f")
+  done
+  shopt -u nullglob
+  [[ -r /etc/ssh/sshd_config ]] && files+=("/etc/ssh/sshd_config")
+  if [[ ${#files[@]} -eq 0 ]]; then
+    return 1
+  fi
+  echo "sshd-config-source: files"
+  for f in "${files[@]}"; do
+    awk '
+      {
+        sub(/#.*/, "")
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+        if ($0 == "") next
+        low = tolower($0)
+        if (low ~ /^match[[:space:]]/) exit
+        if (low ~ /^(permitrootlogin|passwordauthentication|pubkeyauthentication|x11forwarding|permitemptypasswords|maxauthtries)[[:space:]]/) print
+      }
+    ' "$f"
+  done
+}
+
+collect_capped_find() {
+  local label="$1"
+  shift
+  local lines=()
+  local line
+  while IFS= read -r line; do
+    lines+=("$line")
+  done < <(find "$@" 2>/dev/null | head -n 41 || true)
+  local total="${#lines[@]}"
+  local limit="$total"
+  if (( limit > 40 )); then
+    limit=40
+  fi
+  local i
+  for ((i = 0; i < limit; i++)); do
+    printf '%s\n' "${lines[i]}"
+  done
+  if (( total > 40 )); then
+    echo "(truncated: more than 40 ${label} entries found)"
+  fi
+}
+
 {
-  echo "Ratan OS Lite Defensive Audit"
+  echo "Ratan OS Lite Defensive Audit v1.7.0"
   echo "Generated (UTC): $(date -u --iso-8601=seconds)"
   echo
   echo "== Host =="
@@ -43,41 +127,119 @@ mkdir -p "$(dirname "$OUT")"
   ss -tulpen 2>/dev/null || true
   echo
   echo "== Firewall =="
-  sudo nft list ruleset 2>/dev/null || true
-  sudo ufw status verbose 2>/dev/null || true
+  nft_checked=0
+  ufw_checked=0
+  if command -v nft >/dev/null 2>&1; then
+    nft_checked=1
+    if nft_out="$(run_priv nft list ruleset 2>/dev/null)"; then
+      if [[ -n "$nft_out" ]]; then
+        printf '%s\n' "$nft_out"
+      else
+        echo "nft = (empty ruleset)"
+      fi
+    else
+      echo "nft = (unavailable/unprivileged)"
+    fi
+  fi
+  if command -v ufw >/dev/null 2>&1; then
+    ufw_checked=1
+    if ufw_out="$(run_priv ufw status verbose 2>/dev/null)"; then
+      printf '%s\n' "$ufw_out"
+    else
+      echo "ufw = (unavailable/unprivileged)"
+    fi
+  fi
+  if [[ "$nft_checked" -eq 0 && "$ufw_checked" -eq 0 ]]; then
+    echo "firewall = (no nft or ufw installed)"
+  fi
   echo
   echo "== SSH hardening =="
+  sshd_ok=0
   if command -v sshd >/dev/null 2>&1; then
-    sudo sshd -T 2>/dev/null | grep -E '^(permitrootlogin|passwordauthentication|pubkeyauthentication|x11forwarding|permitemptypasswords|maxauthtries)' || true
-  elif [[ -f /etc/ssh/sshd_config ]]; then
-    grep -iE '^(PermitRootLogin|PasswordAuthentication|PubkeyAuthentication)' /etc/ssh/sshd_config || true
+    if sshd_out="$(run_priv sshd -T 2>/dev/null)" && [[ -n "$sshd_out" ]]; then
+      sshd_ok=1
+      echo "sshd-config-source: sshd -T"
+      printf '%s\n' "$sshd_out" | grep -iE '^(permitrootlogin|passwordauthentication|pubkeyauthentication|x11forwarding|permitemptypasswords|maxauthtries)[[:space:]]' || true
+    fi
+  fi
+  if [[ "$sshd_ok" -eq 0 ]]; then
+    collect_sshd_files || echo "sshd-config-source: (unavailable)"
   fi
   echo
   echo "== Kernel sysctl posture =="
   for key in kernel.kptr_restrict kernel.dmesg_restrict net.ipv4.tcp_syncookies net.ipv4.conf.all.accept_redirects fs.protected_symlinks; do
-    sysctl -n "$key" 2>/dev/null | awk -v k="$key" '{print k " = " $0}' || echo "$key = (unavailable)"
+    if val="$(sysctl -n "$key" 2>/dev/null)" && [[ -n "$val" ]]; then
+      printf '%s = %s\n' "$key" "$val"
+    else
+      echo "$key = (unavailable)"
+    fi
   done
   echo
   echo "== World-writable checks (/usr/local/bin, /etc) =="
-  find /usr/local/bin /etc -xdev -perm -0002 ! -type l 2>/dev/null | head -n 40 || true
+  collect_capped_find "world-writable" /usr/local/bin /etc -xdev -perm -0002 ! -type l
   echo
   echo "== SUID/SGID binaries (top 40) =="
-  find /usr/bin /usr/sbin /bin /sbin -xdev -perm /6000 -type f 2>/dev/null | head -n 40 || true
+  collect_capped_find "SUID/SGID" /usr/bin /usr/sbin /bin /sbin -xdev -perm /6000 -type f
   echo
   echo "== Failed systemd units =="
   systemctl --failed --no-pager 2>/dev/null || true
   echo
   echo "== Failed logins (if available) =="
-  sudo journalctl -p warning -b --no-pager 2>/dev/null | tail -n 100 || true
+  run_priv journalctl -p warning -b --no-pager 2>/dev/null | tail -n 100 || true
   echo
   echo "== Filesystem =="
   df -hT
   echo
   echo "== Crypto / PQC readiness (OpenSSL & OpenSSH) =="
-  openssl version 2>/dev/null || echo "openssl = (unavailable)"
-  ssh -V 2>&1 || echo "ssh = (unavailable)"
+  if command -v openssl >/dev/null 2>&1; then
+    echo "openssl: $(openssl version 2>/dev/null || echo '(unavailable)')"
+  else
+    echo "openssl: (unavailable)"
+  fi
   if command -v ssh >/dev/null 2>&1; then
-    ssh -Q kex 2>/dev/null | grep -iE 'mlkem|sntrup|curve25519' | head -n 8 || true
+    echo "ssh: $(ssh -V 2>&1 || echo '(unavailable)')"
+    while IFS= read -r kex; do
+      [[ -n "$kex" ]] && echo "ssh-kex-supported: $kex"
+    done < <(ssh -Q kex 2>/dev/null || true)
+  else
+    echo "ssh: (unavailable)"
+  fi
+  kex_enabled_line=""
+  kex_enabled_source=""
+  if command -v sshd >/dev/null 2>&1; then
+    if kex_tmp="$(run_priv sshd -T 2>/dev/null | awk 'tolower($1)=="kexalgorithms"{print $2; exit}')"; then
+      if [[ -n "$kex_tmp" ]]; then
+        kex_enabled_line="$kex_tmp"
+        kex_enabled_source="sshd -T"
+      fi
+    fi
+  fi
+  if [[ -z "$kex_enabled_line" ]] && command -v ssh >/dev/null 2>&1; then
+    if kex_tmp="$(ssh -G localhost 2>/dev/null | awk 'tolower($1)=="kexalgorithms"{print $2; exit}')"; then
+      if [[ -n "$kex_tmp" ]]; then
+        kex_enabled_line="$kex_tmp"
+        kex_enabled_source="ssh -G localhost"
+      fi
+    fi
+  fi
+  if [[ -n "$kex_enabled_line" ]]; then
+    echo "ssh-kex-enabled-source: $kex_enabled_source"
+    IFS=',' read -r -a kex_arr <<< "$kex_enabled_line"
+    for kex in "${kex_arr[@]}"; do
+      [[ -n "$kex" ]] && echo "ssh-kex-enabled: $kex"
+    done
+  else
+    echo "ssh-kex-enabled-source: (unavailable)"
+  fi
+  if command -v openssl >/dev/null 2>&1; then
+    while IFS= read -r kem_line; do
+      kem_trimmed="$(printf '%s' "$kem_line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      [[ -n "$kem_trimmed" ]] && echo "openssl-kem: $kem_trimmed"
+    done < <(openssl list -kem-algorithms 2>/dev/null || true)
+    while IFS= read -r sig_line; do
+      sig_trimmed="$(printf '%s' "$sig_line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      [[ -n "$sig_trimmed" ]] && echo "openssl-sig: $sig_trimmed"
+    done < <(openssl list -signature-algorithms 2>/dev/null || true)
   fi
   echo
   echo "== Package updates =="
@@ -87,9 +249,28 @@ cat "$OUT"
 
 if [[ "$JSON_MODE" -eq 1 || "$SARIF_MODE" -eq 1 || "$HTML_MODE" -eq 1 || "$MD_MODE" -eq 1 || "$CSV_MODE" -eq 1 || "$CBOM_MODE" -eq 1 ]]; then
   python3 - "$OUT" "$JSON_MODE" "$SARIF_MODE" "$HTML_MODE" "$MD_MODE" "$CSV_MODE" "$CBOM_MODE" <<'PY'
-import csv, html, json, re, sys
+import csv
+import html
+import ipaddress
+import json
+import re
+import sys
+import urllib.parse
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+
+VERSION = "1.7.0"
+PQC_SSH_EXACT = {
+    "mlkem768x25519-sha256",
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
+}
+PQC_OSSL_RE = re.compile(
+    r"(?<![a-z0-9])(x25519mlkem768|ml-?kem(?:-(?:512|768|1024))?|ml-?dsa(?:-(?:44|65|87))?)(?![a-z0-9])",
+    re.I,
+)
+MAC_RE = re.compile(r"(?<![a-z0-9])(hmac|cmac|poly1305|siphash)(?![a-z0-9])", re.I)
 
 txt_path = sys.argv[1]
 want_json = sys.argv[2] == "1"
@@ -98,33 +279,275 @@ want_html = sys.argv[4] == "1"
 want_md = sys.argv[5] == "1"
 want_csv = sys.argv[6] == "1"
 want_cbom = sys.argv[7] == "1"
-lines = Path(txt_path).read_text(encoding="utf-8", errors="replace").splitlines()
-upgradable = sum(1 for l in lines if "[upgradable" in l)
-listening = sum(1 for l in lines if l.startswith(("tcp", "udp")))
 
-def section_lines(header_prefix):
+lines = Path(txt_path).read_text(encoding="utf-8", errors="replace").splitlines()
+
+
+def section_entries(header_prefix: str) -> list[tuple[int, str]]:
     in_sec = False
-    out = []
-    for l in lines:
-        if l.startswith("== "):
-            in_sec = l.startswith(header_prefix)
+    out: list[tuple[int, str]] = []
+    for lineno, raw in enumerate(lines, start=1):
+        if raw.startswith("== "):
+            in_sec = raw.startswith(header_prefix)
             continue
-        if in_sec and l.strip():
-            out.append(l.strip())
+        if in_sec and raw.strip():
+            out.append((lineno, raw.strip()))
     return out
 
-world_writable = len(section_lines("== World-writable checks"))
-suid_count = len(section_lines("== SUID/SGID binaries"))
-sysctl_rows = section_lines("== Kernel sysctl posture")
-sysctl_hardened = sum(
-    1 for row in sysctl_rows
-    if re.search(r"=\s*(1|2)$", row)
-)
-ssh_rows = section_lines("== SSH hardening")
-ssh_root_open = any(re.match(r"^permitrootlogin\s+yes$", r, re.I) for r in ssh_rows)
-ssh_empty_pw = any(re.match(r"^permitemptypasswords\s+yes$", r, re.I) for r in ssh_rows)
-ssh_x11 = any(re.match(r"^x11forwarding\s+yes$", r, re.I) for r in ssh_rows)
-external_listening = sum(1 for l in lines if l.startswith(("tcp", "udp")) and not any(lb in l for lb in ("127.0.0.1:", "[::1]:", "127.0.0.53:")))
+
+def section_header_line(header_prefix: str) -> int:
+    for lineno, raw in enumerate(lines, start=1):
+        if raw.startswith(header_prefix):
+            return lineno
+    return 1
+
+
+def is_loopback_endpoint(local_addr_port: str) -> bool:
+    ep = local_addr_port.strip()
+    if not ep or ep == "*" or ep.startswith("*:"):
+        return False
+    if ep.startswith("["):
+        if "]" not in ep:
+            return False
+        host = ep[1:].split("]", 1)[0]
+    elif ":" in ep:
+        host = ep.rsplit(":", 1)[0]
+    else:
+        host = ep
+    host = host.split("%", 1)[0]
+    if not host or host == "*":
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
+
+
+def md_code_span(text: str) -> str:
+    clean = text.replace("\r", " ").replace("\n", " ")
+    runs = [len(m.group(0)) for m in re.finditer(r"`+", clean)]
+    fence = "`" * (max(runs, default=0) + 1)
+    if clean.startswith("`") or clean.endswith("`") or (clean.startswith(" ") and clean.endswith(" ") and clean.strip()):
+        return f"{fence} {clean} {fence}"
+    return f"{fence}{clean}{fence}"
+
+
+def extract_openssl_alg_name(entry: str) -> str:
+    no_prov = entry.split("@", 1)[0].strip()
+    if no_prov.startswith("{") and no_prov.endswith("}"):
+        parts = [p.strip() for p in no_prov[1:-1].split(",") if p.strip()]
+        for p in parts:
+            if PQC_OSSL_RE.search(p):
+                return p
+        non_oid = [p for p in parts if not re.match(r"^[0-9]+(?:\.[0-9]+)+$", p)]
+        if non_oid:
+            for p in non_oid:
+                if p.isupper() or "-" in p:
+                    return p
+            return non_oid[0]
+        if parts:
+            return parts[0]
+    return no_prov
+
+
+def slug_ref(prefix: str, name: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", name.strip().lower()).strip("-") or "unknown"
+    return f"{prefix}-{slug}"
+
+
+def classify_alg(name: str, default_primitive: str) -> tuple[str, int | None, list[dict[str, str]]]:
+    low = name.lower()
+    if "sntrup761" in low:
+        prim = "combiner" if "x25519" in low else "kem"
+        return prim, None, [
+            {"name": "ratan-os:pqc-capable", "value": "true"},
+            {"name": "ratan-os:pqc-standard", "value": "non-nist-hybrid"},
+        ]
+    is_hybrid = any(c in low for c in ("x25519", "p256", "p384", "secp"))
+    if "mlkem1024" in low or "ml-kem-1024" in low:
+        return ("combiner" if is_hybrid else "kem"), 5, [{"name": "ratan-os:pqc-capable", "value": "true"}]
+    if "mlkem768" in low or "ml-kem-768" in low or "x25519mlkem768" in low:
+        return ("combiner" if is_hybrid else "kem"), 3, [{"name": "ratan-os:pqc-capable", "value": "true"}]
+    if "mlkem512" in low or "ml-kem-512" in low:
+        return ("combiner" if is_hybrid else "kem"), 1, [{"name": "ratan-os:pqc-capable", "value": "true"}]
+    if "ml-dsa-87" in low or "mldsa87" in low:
+        return "signature", 5, [{"name": "ratan-os:pqc-capable", "value": "true"}]
+    if "ml-dsa-65" in low or "mldsa65" in low:
+        return "signature", 3, [{"name": "ratan-os:pqc-capable", "value": "true"}]
+    if "ml-dsa-44" in low or "mldsa44" in low:
+        return "signature", 2, [{"name": "ratan-os:pqc-capable", "value": "true"}]
+    if default_primitive == "signature" and MAC_RE.search(low):
+        return "mac", 0, [{"name": "ratan-os:pqc-capable", "value": "false"}]
+    return default_primitive, 0, [{"name": "ratan-os:pqc-capable", "value": "false"}]
+
+
+# Section-scoped metrics
+update_entries = section_entries("== Package updates")
+upgradable_entries = [(ln, txt) for ln, txt in update_entries if "[upgradable" in txt]
+upgradable = len(upgradable_entries)
+
+socket_entries = section_entries("== Listening sockets")
+listening_entries = [
+    (ln, txt)
+    for ln, txt in socket_entries
+    if txt.split() and txt.split()[0].lower() in {"tcp", "udp", "tcp6", "udp6"}
+]
+listening = len(listening_entries)
+external_listening = 0
+for _, row in listening_entries:
+    cols = row.split()
+    if len(cols) >= 5 and not is_loopback_endpoint(cols[4]):
+        external_listening += 1
+
+ww_raw = section_entries("== World-writable checks")
+world_writable_truncated = any(txt.startswith("(truncated:") for _, txt in ww_raw)
+ww_entries = [(ln, txt) for ln, txt in ww_raw if not txt.startswith("(truncated:")]
+world_writable = len(ww_entries)
+
+suid_raw = section_entries("== SUID/SGID binaries")
+suid_truncated = any(txt.startswith("(truncated:") for _, txt in suid_raw)
+suid_entries = [(ln, txt) for ln, txt in suid_raw if not txt.startswith("(truncated:")]
+suid_count = len(suid_entries)
+
+sysctl_entries = section_entries("== Kernel sysctl posture")
+sysctl_hardened = sum(1 for _, row in sysctl_entries if re.search(r"=\s*(1|2)$", row))
+
+fw_entries = section_entries("== Firewall")
+fw_line = section_header_line("== Firewall")
+ufw_active = False
+ufw_inactive = False
+ufw_default_allow = False
+nft_has_chain = False
+nft_has_enforcement = False
+nft_empty = False
+fw_no_tools = False
+fw_unavail = False
+for ln, row in fw_entries:
+    low = row.lower()
+    if "status: active" in low:
+        ufw_active = True
+        fw_line = ln
+    elif "status: inactive" in low:
+        ufw_inactive = True
+        fw_line = ln
+    elif re.search(r"^default:\s*allow\s*\(incoming\)", low):
+        ufw_default_allow = True
+    elif "nft = (empty ruleset)" in low:
+        nft_empty = True
+    elif "no nft or ufw installed" in low:
+        fw_no_tools = True
+    elif "(unavailable/unprivileged)" in low:
+        fw_unavail = True
+    if low.startswith("chain ") or " hook " in low:
+        nft_has_chain = True
+    if re.search(r"\bpolicy\s+(drop|reject)\b", low) or re.search(r"\b(drop|reject)\b", low):
+        nft_has_enforcement = True
+
+if ufw_active and ufw_default_allow and not nft_has_enforcement:
+    firewall_status = "weak"
+elif ufw_active:
+    firewall_status = "active"
+elif nft_has_chain and nft_has_enforcement:
+    firewall_status = "active"
+elif nft_has_chain:
+    firewall_status = "weak"
+elif ufw_inactive or nft_empty or fw_no_tools or not fw_entries:
+    firewall_status = "missing"
+elif fw_unavail:
+    firewall_status = "unknown"
+else:
+    firewall_status = "missing"
+
+ssh_entries = section_entries("== SSH hardening")
+ssh_map: dict[str, tuple[str, int]] = {}
+for ln, row in ssh_entries:
+    if row.lower().startswith("sshd-config-source:"):
+        continue
+    clean = row.split("#", 1)[0].strip()
+    if not clean:
+        continue
+    m = re.match(
+        r"^(permitrootlogin|passwordauthentication|pubkeyauthentication|x11forwarding|permitemptypasswords|maxauthtries)\s+(\S+)",
+        clean,
+        re.I,
+    )
+    if m:
+        key = m.group(1).lower()
+        val = m.group(2)
+        if key not in ssh_map:
+            ssh_map[key] = (val, ln)
+
+ssh_root_open = ssh_map.get("permitrootlogin", ("", 0))[0].lower() == "yes"
+ssh_empty_pw = ssh_map.get("permitemptypasswords", ("", 0))[0].lower() == "yes"
+ssh_x11 = ssh_map.get("x11forwarding", ("", 0))[0].lower() == "yes"
+ssh_password_auth = ssh_map.get("passwordauthentication", ("", 0))[0].lower() == "yes"
+ssh_pubkey_disabled = ssh_map.get("pubkeyauthentication", ("", 0))[0].lower() == "no"
+ssh_max_auth_tries: int | None = None
+if "maxauthtries" in ssh_map:
+    try:
+        ssh_max_auth_tries = int(ssh_map["maxauthtries"][0])
+    except ValueError:
+        ssh_max_auth_tries = None
+ssh_max_auth_tries_high = ssh_max_auth_tries is not None and ssh_max_auth_tries > 4
+
+crypto_entries = section_entries("== Crypto / PQC readiness")
+crypto_header_line = section_header_line("== Crypto / PQC readiness")
+openssl_version_line = ""
+ssh_version_line = ""
+ssh_kex_supported: list[str] = []
+ssh_kex_enabled: list[str] = []
+openssl_kems: list[str] = []
+openssl_sigs: list[str] = []
+
+for _, row in crypto_entries:
+    low = row.lower()
+    if low.startswith("openssl:"):
+        val = row.split(":", 1)[1].strip()
+        if val and val != "(unavailable)":
+            openssl_version_line = val
+    elif low.startswith("ssh:"):
+        val = row.split(":", 1)[1].strip()
+        if val and val != "(unavailable)":
+            ssh_version_line = val
+    elif low.startswith("ssh-kex-supported:"):
+        kex = row.split(":", 1)[1].strip()
+        if kex:
+            ssh_kex_supported.append(kex)
+    elif low.startswith("ssh-kex-enabled:"):
+        kex_val = row.split(":", 1)[1].strip()
+        for item in kex_val.split(","):
+            item = item.strip()
+            if item:
+                ssh_kex_enabled.append(item)
+    elif low.startswith("ssh-kex-enabled-source:"):
+        continue
+    elif low.startswith("openssl-kem:"):
+        val = row.split(":", 1)[1].strip()
+        if val:
+            openssl_kems.append(val)
+    elif low.startswith("openssl-sig:"):
+        val = row.split(":", 1)[1].strip()
+        if val:
+            openssl_sigs.append(val)
+    elif row.startswith("OpenSSL ") and not openssl_version_line:
+        openssl_version_line = row
+    elif row.startswith("OpenSSH_") and not ssh_version_line:
+        ssh_version_line = row
+    elif re.match(r"^[a-z0-9._-]+@[a-z0-9.-]+$|^(?:diffie-hellman|ecdh|curve25519|sntrup|mlkem)[a-z0-9._@-]*$", low):
+        ssh_kex_supported.append(row)
+
+# Deduplicate while preserving order
+ssh_kex_supported = list(dict.fromkeys(ssh_kex_supported))
+ssh_kex_enabled = list(dict.fromkeys(ssh_kex_enabled))
+pqc_ssh_kex_supported = any(k.lower() in PQC_SSH_EXACT for k in ssh_kex_supported)
+pqc_ssh_kex_enabled = any(k.lower() in PQC_SSH_EXACT for k in ssh_kex_enabled)
+pqc_openssl_available = any(PQC_OSSL_RE.search(entry) for entry in openssl_kems + openssl_sigs)
+
 score = max(
     0,
     100
@@ -132,28 +555,40 @@ score = max(
     - min(upgradable * 2, 30)
     - (15 if ssh_root_open else 0)
     - (20 if ssh_empty_pw else 0)
-    - (5 if ssh_x11 else 0),
+    - (5 if ssh_x11 else 0)
+    - (10 if ssh_password_auth else 0)
+    - (10 if ssh_pubkey_disabled else 0)
+    - (5 if ssh_max_auth_tries_high else 0)
+    - (10 if firewall_status == "missing" else (5 if firewall_status == "weak" else 0)),
 )
 
 if want_json:
     json_path = txt_path[:-4] + ".json" if txt_path.endswith(".txt") else txt_path + ".json"
-    crypto_rows = section_lines("== Crypto / PQC readiness")
-    pqc_kex = any(re.search(r"mlkem|sntrup761", r, re.I) for r in crypto_rows)
     summary = {
         "tool": "Ratan OS Defensive Audit",
-        "version": "1.6.0",
+        "version": VERSION,
         "report_file": txt_path,
         "line_count": len(lines),
         "listening_lines": listening,
+        "external_listening_count": external_listening,
         "upgradable_lines": upgradable,
         "world_writable_count": world_writable,
+        "world_writable_truncated": world_writable_truncated,
         "suid_count": suid_count,
+        "suid_truncated": suid_truncated,
         "sysctl_hardened_count": sysctl_hardened,
+        "firewall_status": firewall_status,
         "ssh_root_login_enabled": ssh_root_open,
         "ssh_empty_passwords_enabled": ssh_empty_pw,
         "ssh_x11_forwarding_enabled": ssh_x11,
-        "external_listening_count": external_listening,
-        "pqc_ssh_kex_available": pqc_kex,
+        "ssh_password_auth_enabled": ssh_password_auth,
+        "ssh_pubkey_auth_disabled": ssh_pubkey_disabled,
+        "ssh_max_auth_tries": ssh_max_auth_tries,
+        "ssh_max_auth_tries_high": ssh_max_auth_tries_high,
+        "pqc_ssh_kex_available": pqc_ssh_kex_supported,
+        "pqc_ssh_kex_supported": pqc_ssh_kex_supported,
+        "pqc_ssh_kex_enabled": pqc_ssh_kex_enabled,
+        "pqc_openssl_available": pqc_openssl_available,
         "hardening_score": score,
     }
     Path(json_path).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -161,27 +596,124 @@ if want_json:
 
 if want_cbom:
     cbom_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".cbom.json"
-    crypto_rows = section_lines("== Crypto / PQC readiness")
-    comps = []
-    for idx, row in enumerate(crypto_rows[:20], start=1):
-        is_pqc = bool(re.search(r"mlkem|sntrup|ml-?dsa", row, re.I))
+    comps: list[dict[str, object]] = []
+    seen_refs: dict[str, dict[str, object]] = {}
+
+    if openssl_version_line:
+        ossl_comp: dict[str, object] = {
+            "type": "library",
+            "bom-ref": "lib-openssl",
+            "name": "openssl",
+        }
+        m_ver = re.search(r"OpenSSL\s+([0-9]+\.[0-9]+\.[0-9A-Za-z._-]+)", openssl_version_line)
+        if m_ver:
+            ossl_comp["version"] = m_ver.group(1)
+        comps.append(ossl_comp)
+
+    if ssh_version_line:
+        ssh_comp: dict[str, object] = {
+            "type": "application",
+            "bom-ref": "app-openssh",
+            "name": "openssh",
+        }
+        m_ver = re.search(r"OpenSSH_([0-9]+\.[0-9A-Za-z._-]+)", ssh_version_line)
+        if m_ver:
+            ssh_comp["version"] = m_ver.group(1)
+        comps.append(ssh_comp)
+
+    ssh_kex_refs: list[str] = []
+    supported_set = {k.lower() for k in ssh_kex_supported}
+    enabled_set = {k.lower() for k in ssh_kex_enabled}
+    for kex in list(dict.fromkeys(ssh_kex_supported + ssh_kex_enabled)):
+        ref = slug_ref("crypto-alg-ssh-kex", kex)
+        if ref in seen_refs:
+            continue
+        primitive, nist_level, extra_props = classify_alg(kex, "key-agree")
+        alg_props: dict[str, object] = {"primitive": primitive}
+        if nist_level is not None:
+            alg_props["nistQuantumSecurityLevel"] = nist_level
+        props = list(extra_props) + [
+            {"name": "ratan-os:ssh-kex-supported", "value": str(kex.lower() in supported_set).lower()},
+            {"name": "ratan-os:ssh-kex-enabled", "value": str(kex.lower() in enabled_set).lower()},
+        ]
+        comp = {
+            "type": "cryptographic-asset",
+            "bom-ref": ref,
+            "name": kex,
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": alg_props,
+            },
+            "properties": props,
+        }
+        seen_refs[ref] = comp
+        comps.append(comp)
+        ssh_kex_refs.append(ref)
+
+    openssl_alg_refs: list[str] = []
+    for raw_entry, default_prim, ref_prefix in (
+        [(e, "kem", "crypto-alg-openssl-kem") for e in openssl_kems]
+        + [(e, "signature", "crypto-alg-openssl-sig") for e in openssl_sigs]
+    ):
+        alg_name = extract_openssl_alg_name(raw_entry)
+        primitive, nist_level, extra_props = classify_alg(alg_name, default_prim)
+        ref = slug_ref(ref_prefix if primitive != "mac" else "crypto-alg-openssl-mac", alg_name)
+        if ref in seen_refs:
+            continue
+        alg_props = {"primitive": primitive}
+        if nist_level is not None:
+            alg_props["nistQuantumSecurityLevel"] = nist_level
+        comp = {
+            "type": "cryptographic-asset",
+            "bom-ref": ref,
+            "name": alg_name,
+            "cryptoProperties": {
+                "assetType": "algorithm",
+                "algorithmProperties": alg_props,
+            },
+            "properties": list(extra_props),
+        }
+        seen_refs[ref] = comp
+        comps.append(comp)
+        openssl_alg_refs.append(ref)
+
+    if ssh_version_line or ssh_kex_refs:
+        proto_props: dict[str, object] = {"type": "ssh", "version": "2.0"}
+        if ssh_kex_refs:
+            proto_props["cryptoRefArray"] = ssh_kex_refs
         comps.append({
             "type": "cryptographic-asset",
-            "bom-ref": f"host-crypto-{idx}",
-            "name": row[:120],
+            "bom-ref": "crypto-protocol-ssh",
+            "name": "SSH",
             "cryptoProperties": {
-                "assetType": "protocol" if "kex" in row.lower() or "ssh" in row.lower() or "mlkem" in row.lower() else "library",
-                "algorithmProperties": {"nistQuantumSecurityLevel": 3 if is_pqc else 0},
+                "assetType": "protocol",
+                "protocolProperties": proto_props,
             },
-            "properties": [{"name": "ratan-os:pqc-capable", "value": str(is_pqc).lower()}],
         })
+
+    if openssl_version_line or openssl_alg_refs:
+        tls_props: dict[str, object] = {"type": "tls"}
+        if openssl_alg_refs:
+            tls_props["cryptoRefArray"] = openssl_alg_refs
+        comps.append({
+            "type": "cryptographic-asset",
+            "bom-ref": "crypto-protocol-tls",
+            "name": "TLS",
+            "cryptoProperties": {
+                "assetType": "protocol",
+                "protocolProperties": tls_props,
+            },
+        })
+
     cbom = {
+        "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
         "bomFormat": "CycloneDX",
         "specVersion": "1.6",
+        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
         "version": 1,
         "metadata": {
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "tools": {"components": [{"type": "application", "name": "ratan-audit", "version": "1.6.0"}]},
+            "tools": {"components": [{"type": "application", "name": "ratan-audit", "version": VERSION}]},
         },
         "components": comps,
     }
@@ -190,42 +722,192 @@ if want_cbom:
 
 if want_sarif:
     sarif_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".sarif.json"
-    results = []
+    rule_defs = {
+        "RATAN-OS-UPDATES": (
+            "Pending package updates",
+            "warning",
+            "Apply pending OS security and package updates via apt update && apt upgrade.",
+        ),
+        "RATAN-OS-WORLD-WRITABLE": (
+            "World-writable paths detected",
+            "error",
+            "Remove world-writable permissions (chmod o-w) on files and directories under /usr/local/bin and /etc.",
+        ),
+        "RATAN-OS-SSH-ROOT-LOGIN": (
+            "SSH root login enabled",
+            "error",
+            "Set PermitRootLogin no in sshd_config and use non-root accounts with sudo.",
+        ),
+        "RATAN-OS-SSH-EMPTY-PW": (
+            "SSH empty passwords permitted",
+            "error",
+            "Set PermitEmptyPasswords no in sshd_config.",
+        ),
+        "RATAN-OS-SSH-X11": (
+            "SSH X11 forwarding enabled",
+            "warning",
+            "Set X11Forwarding no in sshd_config unless explicitly required.",
+        ),
+        "RATAN-OS-SSH-PASSWORD-AUTH": (
+            "SSH password authentication enabled",
+            "warning",
+            "Disable PasswordAuthentication (set PasswordAuthentication no) and require SSH keys.",
+        ),
+        "RATAN-OS-SSH-PUBKEY-DISABLED": (
+            "SSH public key authentication disabled",
+            "warning",
+            "Enable PubkeyAuthentication yes in sshd_config.",
+        ),
+        "RATAN-OS-SSH-MAX-AUTH-TRIES": (
+            "SSH MaxAuthTries exceeds recommended threshold",
+            "warning",
+            "Set MaxAuthTries 4 or lower in sshd_config to limit brute-force attempts.",
+        ),
+        "RATAN-OS-FIREWALL-MISSING": (
+            "Host firewall missing or inactive",
+            "warning",
+            "Enable ufw or configure an active nftables ruleset with default-drop inbound policy.",
+        ),
+        "RATAN-OS-FIREWALL-WEAK": (
+            "Host firewall policy is weak",
+            "warning",
+            "Review ufw/nftables rules to ensure inbound traffic defaults to deny/drop.",
+        ),
+        "RATAN-OS-FIREWALL-UNKNOWN": (
+            "Host firewall state could not be inspected",
+            "note",
+            "Re-run ratan-audit as root or with sudo to inspect ufw and nftables rules.",
+        ),
+        "RATAN-OS-PQC-SSH-DISABLED": (
+            "Post-quantum hybrid SSH KEX not enabled",
+            "note",
+            "Enable mlkem768x25519-sha256 or sntrup761x25519-sha512@openssh.com in OpenSSH KexAlgorithms.",
+        ),
+        "RATAN-OS-PQC-OPENSSL-MISSING": (
+            "Post-quantum OpenSSL algorithms not detected",
+            "note",
+            "Upgrade to OpenSSL 3.5+ with ML-KEM/ML-DSA/X25519MLKEM768 support when available for this distribution.",
+        ),
+    }
+
+    report_uri = urllib.parse.quote(Path(txt_path).name)
+
+    def make_result(rule_id: str, msg: str, line_no: int) -> dict[str, object]:
+        _, level, _ = rule_defs[rule_id]
+        return {
+            "ruleId": rule_id,
+            "level": level,
+            "message": {"text": msg},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": report_uri},
+                    "region": {"startLine": max(1, line_no)},
+                }
+            }],
+        }
+
+    results: list[dict[str, object]] = []
     if upgradable > 0:
-        results.append({
-            "ruleId": "RATAN-OS-UPDATES",
-            "level": "warning",
-            "message": {"text": f"{upgradable} package update(s) available on host."},
-        })
+        results.append(make_result(
+            "RATAN-OS-UPDATES",
+            f"{upgradable} package update(s) available on host.",
+            upgradable_entries[0][0],
+        ))
     if world_writable > 0:
-        results.append({
-            "ruleId": "RATAN-OS-WORLD-WRITABLE",
-            "level": "error",
-            "message": {"text": f"{world_writable} world-writable path(s) detected under /usr/local/bin or /etc."},
-        })
+        suffix = " (truncated at 40)" if world_writable_truncated else ""
+        results.append(make_result(
+            "RATAN-OS-WORLD-WRITABLE",
+            f"{world_writable} world-writable path(s) detected under /usr/local/bin or /etc{suffix}.",
+            ww_entries[0][0],
+        ))
     if ssh_root_open:
-        results.append({
-            "ruleId": "RATAN-OS-SSH-ROOT-LOGIN",
-            "level": "error",
-            "message": {"text": "SSH PermitRootLogin is enabled (set PermitRootLogin no)."},
-        })
+        results.append(make_result(
+            "RATAN-OS-SSH-ROOT-LOGIN",
+            "SSH PermitRootLogin is enabled (set PermitRootLogin no).",
+            ssh_map["permitrootlogin"][1],
+        ))
     if ssh_empty_pw:
-        results.append({
-            "ruleId": "RATAN-OS-SSH-EMPTY-PW",
-            "level": "error",
-            "message": {"text": "SSH PermitEmptyPasswords is enabled (set PermitEmptyPasswords no)."},
-        })
+        results.append(make_result(
+            "RATAN-OS-SSH-EMPTY-PW",
+            "SSH PermitEmptyPasswords is enabled (set PermitEmptyPasswords no).",
+            ssh_map["permitemptypasswords"][1],
+        ))
     if ssh_x11:
-        results.append({
-            "ruleId": "RATAN-OS-SSH-X11",
-            "level": "warning",
-            "message": {"text": "SSH X11Forwarding is enabled (set X11Forwarding no unless required)."},
-        })
+        results.append(make_result(
+            "RATAN-OS-SSH-X11",
+            "SSH X11Forwarding is enabled (set X11Forwarding no unless required).",
+            ssh_map["x11forwarding"][1],
+        ))
+    if ssh_password_auth:
+        results.append(make_result(
+            "RATAN-OS-SSH-PASSWORD-AUTH",
+            "SSH PasswordAuthentication is enabled (set PasswordAuthentication no).",
+            ssh_map["passwordauthentication"][1],
+        ))
+    if ssh_pubkey_disabled:
+        results.append(make_result(
+            "RATAN-OS-SSH-PUBKEY-DISABLED",
+            "SSH PubkeyAuthentication is disabled (set PubkeyAuthentication yes).",
+            ssh_map["pubkeyauthentication"][1],
+        ))
+    if ssh_max_auth_tries_high:
+        results.append(make_result(
+            "RATAN-OS-SSH-MAX-AUTH-TRIES",
+            f"SSH MaxAuthTries is {ssh_max_auth_tries} (recommended <= 4).",
+            ssh_map["maxauthtries"][1],
+        ))
+    if firewall_status == "missing":
+        results.append(make_result(
+            "RATAN-OS-FIREWALL-MISSING",
+            "No active ufw or nftables firewall policy detected.",
+            fw_line,
+        ))
+    elif firewall_status == "weak":
+        results.append(make_result(
+            "RATAN-OS-FIREWALL-WEAK",
+            "Firewall is present but lacks an inbound drop/reject default policy.",
+            fw_line,
+        ))
+    elif firewall_status == "unknown":
+        results.append(make_result(
+            "RATAN-OS-FIREWALL-UNKNOWN",
+            "Firewall status could not be verified without elevated privileges.",
+            fw_line,
+        ))
+    if not pqc_ssh_kex_enabled:
+        detail = (
+            "PQC hybrid KEX is supported by OpenSSH but not enabled in active configuration."
+            if pqc_ssh_kex_supported
+            else "No PQC hybrid SSH KEX (mlkem768x25519-sha256 or sntrup761x25519-sha512) detected."
+        )
+        results.append(make_result("RATAN-OS-PQC-SSH-DISABLED", detail, crypto_header_line))
+    if not pqc_openssl_available:
+        results.append(make_result(
+            "RATAN-OS-PQC-OPENSSL-MISSING",
+            "OpenSSL KEM/signature inventory does not advertise X25519MLKEM768, ML-KEM, or ML-DSA.",
+            crypto_header_line,
+        ))
+
+    rules_array = [
+        {
+            "id": rid,
+            "shortDescription": {"text": desc},
+            "defaultConfiguration": {"level": lvl},
+            "help": {"text": help_txt},
+        }
+        for rid, (desc, lvl, help_txt) in rule_defs.items()
+    ]
     sarif = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
-            "tool": {"driver": {"name": "Ratan OS Defensive Audit", "version": "1.6.0"}},
+            "tool": {
+                "driver": {
+                    "name": "Ratan OS Defensive Audit",
+                    "version": VERSION,
+                    "rules": rules_array,
+                }
+            },
             "results": results,
         }],
     }
@@ -234,32 +916,69 @@ if want_sarif:
 
 if want_md:
     md_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".md"
-    recs = []
+    recs: list[str] = []
     if upgradable > 0:
         recs.append(f"- Apply {upgradable} pending package update(s) via `apt update && apt upgrade`.")
     if world_writable > 0:
-        recs.append(f"- Remove world-writable permissions on {world_writable} path(s) under `/usr/local/bin` or `/etc`.")
+        extra = " (list truncated at 40)" if world_writable_truncated else ""
+        recs.append(f"- Remove world-writable permissions on {world_writable} path(s){extra} under `/usr/local/bin` or `/etc`.")
     if ssh_root_open:
-        recs.append("- Disable root SSH login (`PermitRootLogin no`) and enforce key-based authentication.")
+        recs.append("- Disable root SSH login (`PermitRootLogin no`).")
+    if ssh_empty_pw:
+        recs.append("- Disable empty SSH passwords (`PermitEmptyPasswords no`).")
+    if ssh_x11:
+        recs.append("- Disable SSH X11 forwarding (`X11Forwarding no`) unless required.")
+    if ssh_password_auth:
+        recs.append("- Disable SSH password authentication (`PasswordAuthentication no`) and enforce key-based login.")
+    if ssh_pubkey_disabled:
+        recs.append("- Enable SSH public key authentication (`PubkeyAuthentication yes`).")
+    if ssh_max_auth_tries_high:
+        recs.append(f"- Lower SSH `MaxAuthTries` from {ssh_max_auth_tries} to `4` or less.")
+    if firewall_status == "missing":
+        recs.append("- Enable `ufw` or load an active `nftables` ruleset with default-drop inbound policy.")
+    elif firewall_status == "weak":
+        recs.append("- Harden the firewall default inbound policy to `drop`/`reject`.")
+    elif firewall_status == "unknown":
+        recs.append("- Re-run `ratan-audit` with elevated privileges to inspect `ufw`/`nftables`.")
+    if not pqc_ssh_kex_enabled:
+        recs.append("- Enable hybrid PQC SSH key exchange (`mlkem768x25519-sha256` or `sntrup761x25519-sha512@openssh.com`).")
+    if not pqc_openssl_available:
+        recs.append("- Plan migration to OpenSSL 3.5+ for native `ML-KEM`, `ML-DSA`, and `X25519MLKEM768` support.")
     if not recs:
         recs.append("- No critical baseline gaps flagged; continue regular patching and audit reviews.")
+
+    ww_display = f"{world_writable}+ (truncated)" if world_writable_truncated else str(world_writable)
+    suid_display = f"{suid_count}+ (truncated)" if suid_truncated else str(suid_count)
+    max_tries_display = "Not set" if ssh_max_auth_tries is None else (
+        f"{ssh_max_auth_tries} (HIGH)" if ssh_max_auth_tries_high else str(ssh_max_auth_tries)
+    )
     md = "\n".join([
-        "# Ratan OS v1.6.0 — Defensive Host Audit Report",
+        f"# Ratan OS v{VERSION} — Defensive Host Audit Report",
         "",
         "| Metric | Value |",
         "| --- | --- |",
         f"| Hardening Score | **{score}/100** |",
         f"| Listening Sockets | {listening} |",
+        f"| External Listening Sockets | {external_listening} |",
         f"| Upgradable Packages | {upgradable} |",
-        f"| World-Writable Paths | {world_writable} |",
-        f"| SUID/SGID Binaries | {suid_count} |",
+        f"| World-Writable Paths | {ww_display} |",
+        f"| SUID/SGID Binaries | {suid_display} |",
         f"| Sysctl Hardened Keys | {sysctl_hardened} |",
+        f"| Firewall Status | {firewall_status} |",
         f"| SSH Root Login Enabled | {'YES (RISK)' if ssh_root_open else 'No / Restricted'} |",
+        f"| SSH Empty Passwords Enabled | {'YES (RISK)' if ssh_empty_pw else 'No'} |",
+        f"| SSH X11 Forwarding Enabled | {'YES (WARN)' if ssh_x11 else 'No'} |",
+        f"| SSH Password Auth Enabled | {'YES (WARN)' if ssh_password_auth else 'No'} |",
+        f"| SSH Pubkey Auth Disabled | {'YES (WARN)' if ssh_pubkey_disabled else 'No'} |",
+        f"| SSH MaxAuthTries | {max_tries_display} |",
+        f"| PQC SSH KEX Supported | {'Yes' if pqc_ssh_kex_supported else 'No'} |",
+        f"| PQC SSH KEX Enabled | {'Yes' if pqc_ssh_kex_enabled else 'No'} |",
+        f"| PQC OpenSSL Available | {'Yes' if pqc_openssl_available else 'No'} |",
         "",
         "## Remediation Priorities",
         *recs,
         "",
-        f"_Source report: `{txt_path}`_",
+        f"_Source report: {md_code_span(txt_path)}_",
         "",
     ])
     Path(md_path).write_text(md, encoding="utf-8")
@@ -270,34 +989,55 @@ if want_csv:
     with open(csv_path, "w", encoding="utf-8", newline="") as cf:
         w = csv.writer(cf)
         w.writerow(["metric", "value"])
-        w.writerow(["version", "1.6.0"])
+        w.writerow(["version", VERSION])
         w.writerow(["hardening_score", score])
         w.writerow(["listening_lines", listening])
+        w.writerow(["external_listening_count", external_listening])
         w.writerow(["upgradable_lines", upgradable])
         w.writerow(["world_writable_count", world_writable])
+        w.writerow(["world_writable_truncated", world_writable_truncated])
         w.writerow(["suid_count", suid_count])
+        w.writerow(["suid_truncated", suid_truncated])
         w.writerow(["sysctl_hardened_count", sysctl_hardened])
+        w.writerow(["firewall_status", firewall_status])
         w.writerow(["ssh_root_login_enabled", ssh_root_open])
         w.writerow(["ssh_empty_passwords_enabled", ssh_empty_pw])
         w.writerow(["ssh_x11_forwarding_enabled", ssh_x11])
-        w.writerow(["external_listening_count", external_listening])
+        w.writerow(["ssh_password_auth_enabled", ssh_password_auth])
+        w.writerow(["ssh_pubkey_auth_disabled", ssh_pubkey_disabled])
+        w.writerow(["ssh_max_auth_tries", "" if ssh_max_auth_tries is None else ssh_max_auth_tries])
+        w.writerow(["ssh_max_auth_tries_high", ssh_max_auth_tries_high])
+        w.writerow(["pqc_ssh_kex_available", pqc_ssh_kex_supported])
+        w.writerow(["pqc_ssh_kex_supported", pqc_ssh_kex_supported])
+        w.writerow(["pqc_ssh_kex_enabled", pqc_ssh_kex_enabled])
+        w.writerow(["pqc_openssl_available", pqc_openssl_available])
     print("CSV summary saved to:", csv_path)
 
 if want_html:
     html_path = (txt_path[:-4] if txt_path.endswith(".txt") else txt_path) + ".html"
+    ww_html = f"{world_writable}+" if world_writable_truncated else str(world_writable)
+    suid_html = f"{suid_count}+" if suid_truncated else str(suid_count)
+    ssh_issues = sum([ssh_root_open, ssh_empty_pw, ssh_x11, ssh_password_auth, ssh_pubkey_disabled, ssh_max_auth_tries_high])
     doc = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<title>Ratan OS v1.6.0 Host Audit Report</title>
-<style>body{{background:#070c14;color:#dce8f2;font-family:system-ui,sans-serif;padding:24px;max-width:960px;margin:auto}}
-h1{{color:#00ffc8}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:18px 0}}
-.box{{background:#0f1724;border:1px solid #1e2d44;border-radius:10px;padding:12px}}.box b{{display:block;font-size:22px;color:#00d4ff}}
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Ratan OS v{VERSION} Host Audit Report</title>
+<style>body{{background:#070c14;color:#dce8f2;font-family:system-ui,sans-serif;padding:24px;max-width:1040px;margin:auto}}
+h1{{color:#00ffc8}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px;margin:18px 0}}
+.box{{background:#0f1724;border:1px solid #1e2d44;border-radius:10px;padding:12px}}.box span{{font-size:12px;color:#8fa3ba}}.box b{{display:block;font-size:20px;color:#00d4ff;margin-top:4px}}
 pre{{background:#05080f;border:1px solid #1e2d44;border-radius:10px;padding:16px;overflow:auto;font-size:12px;line-height:1.5}}</style>
-</head><body><h1>Ratan OS v1.6.0 Defensive Host Audit</h1>
+</head><body><h1>Ratan OS v{VERSION} Defensive Host Audit</h1>
 <div class="grid">
 <div class="box"><span>Hardening Score</span><b>{score}/100</b></div>
-<div class="box"><span>Listening Sockets</span><b>{listening}</b></div>
+<div class="box"><span>Listening / External</span><b>{listening} / {external_listening}</b></div>
 <div class="box"><span>Upgradable Pkgs</span><b>{upgradable}</b></div>
-<div class="box"><span>World-Writable</span><b>{world_writable}</b></div>
+<div class="box"><span>World-Writable</span><b>{html.escape(ww_html)}</b></div>
+<div class="box"><span>SUID/SGID</span><b>{html.escape(suid_html)}</b></div>
 <div class="box"><span>Sysctl Hardened</span><b>{sysctl_hardened}</b></div>
+<div class="box"><span>Firewall</span><b>{html.escape(firewall_status)}</b></div>
+<div class="box"><span>SSH Flags</span><b>{ssh_issues}</b></div>
+<div class="box"><span>PQC SSH (Sup/En)</span><b>{'Y' if pqc_ssh_kex_supported else 'N'} / {'Y' if pqc_ssh_kex_enabled else 'N'}</b></div>
+<div class="box"><span>PQC OpenSSL</span><b>{'Yes' if pqc_openssl_available else 'No'}</b></div>
 </div><pre>{html.escape(chr(10).join(lines))}</pre></body></html>"""
     Path(html_path).write_text(doc, encoding="utf-8")
     print("HTML report saved to:", html_path)

@@ -66,8 +66,8 @@ LB_DEBIAN_INSTALLER_GUI="false"
 LB_GRUB_SPLASH=""
 
 # $LB_HDD_LABEL: set hdd label
-# (Default: UBUNTU)
-LB_HDD_LABEL="UBUNTU"
+# (Default: DEBIAN_LIVE)
+LB_HDD_LABEL="DEBIAN_LIVE"
 
 # $LB_HDD_SIZE: set hdd filesystem size
 # (Default: 10000)
@@ -122,8 +122,8 @@ LB_NET_ROOT_FILESYSTEM="nfs"
 LB_NET_ROOT_MOUNTOPTIONS=""
 
 # $LB_NET_ROOT_PATH: set netboot server directory
-# (Default: /srv/ubuntu-live)
-LB_NET_ROOT_PATH="/srv/ubuntu-live"
+# (Default: /srv/debian-live)
+LB_NET_ROOT_PATH="/srv/debian-live"
 
 # $LB_NET_ROOT_SERVER: set netboot server address
 # (Default: 192.168.1.1)

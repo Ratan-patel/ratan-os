@@ -1,0 +1,12 @@
+# Generated live-build state and ISO artifacts
+/artifacts/
+/.build/
+/binary/
+/cache/
+/chroot/
+/local/
+*.iso
+*.zsync.xz
+binary.*
+chroot.*
+wget-log*

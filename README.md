@@ -23,8 +23,8 @@ The curated Tool Collections include Nmap, arp-scan, traceroute, SQLMap, FFUF, G
 The tested legacy-BIOS command for the AI Edition is:
 
 ```bash
-qemu-system-x86_64 -M pc -accel kvm -m 8192 -smp 4 \\
-  -cdrom ratan-os-lite-ai-amd64.iso -boot order=d \\
+qemu-system-x86_64 -M pc -accel kvm -m 8192 -smp 4 \
+  -cdrom ratan-os-lite-ai-amd64.iso -boot order=d \
   -nic user,model=e1000 -display gtk
 ```
 
@@ -62,7 +62,10 @@ SQLMap, Gobuster, FFUF and similar tools are intended only for approved targets 
 
 Ratan OS build configuration and documentation are published in this repository. Third-party components retain their original licenses. The bundled Qwen3 model is distributed under its applicable Apache-2.0 terms; review the release documentation and upstream notices before redistribution.
 
-## v1.6.0 Security Upgrades
-- Unified `ratan-audit` version reporting to `1.6.0` (with `--version`) across JSON, SARIF 2.1.0, CycloneDX 1.6 CBOM, CSV, Markdown, and HTML outputs.
-- Added `PermitEmptyPasswords`, `X11Forwarding`, `MaxAuthTries` SSH checks and `external_listening_count` socket posture metrics.
-- Added GitHub Actions CI workflow (`.github/workflows/ci.yml`).
+## v1.7.0 Security & Cybersecurity Upgrades
+- Upgraded `ratan-audit` to `1.7.0` (kept byte-identical across `lite/` and `lite-ai/`) with schema-valid CycloneDX 1.6 CBOM (`$schema`, `serialNumber`, separated software vs `cryptographic-asset` entries, accurate NIST quantum security levels, `sntrup761` `non-nist-hybrid` tagging, and `protocolProperties`).
+- Added untruncated SSH KEX supported vs configured discovery (`ssh -Q kex`, `sshd -T`, `ssh -G localhost`), OpenSSL 3.5+ `ML-KEM`/`ML-DSA`/`X25519MLKEM768` readiness checks, `sshd_config` + `sshd_config.d/*.conf` fallback parsing, IPv4/IPv6 loopback parsing via `ipaddress`, truncation flags, and firewall (`ufw`/`nftables`) posture scoring.
+- Upgraded SARIF 2.1.0 output with `tool.driver.rules` and `results[].locations`, added CommonMark-safe Markdown backtick fencing, strict CSP + viewport metadata in HTML, and full metric parity across JSON, CSV, Markdown, and HTML.
+- Hardened `ratan-ai` (fixed CWE-426 empty `LD_LIBRARY_PATH` entry, private `0700` per-user state dir, port-scoped PID/log files, mandatory `.sha256` verification, `/proc` PID identity validation, `INT`/`TERM` traps, and RAM/checksum doctor output) and `fetch-ai-assets.sh` (HTTPS/TLS 1.2+, atomic runtime swap and `.sha256` writes, corrupt/oversized partial handling).
+- Hardened `scripts/build_data_iso.py` (symlink skipping + containment + cycle detection, byte-safe UTF-16BE Joliet truncation, explicit `ValueError` checks replacing `assert`, PVD + bounds verification, `SOURCE_DATE_EPOCH`, atomic writes) with stdlib `unittest` suites (`tests/test_build_data_iso.py`, `tests/test_ratan_audit.py`).
+- Enabled Debian security updates (`--security true` / `LB_SECURITY="true"`), cleaned root Ubuntu leftovers (`debian-archive-keyring`, `deb.debian.org/debian`, `DEBIAN_LIVE`, `/srv/debian-live`), added `--hold` to `.desktop` launchers, and hardened `.github/workflows/ci.yml` (`permissions: contents: read`, `timeout-minutes: 10`, SHA-pinned checkout, `shellcheck`, `ruff`).

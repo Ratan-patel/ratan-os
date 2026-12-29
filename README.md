@@ -48,6 +48,21 @@ Use Ratan OS only on systems and networks covered by explicit written authorizat
 
 SQLMap, Gobuster, FFUF and similar tools are intended only for approved targets and controlled request rates. Do not place production credentials, regulated data, customer information or private keys into the local AI assistant.
 
+## Launch Turnkey Cloud VM (No Local Download)
+
+Run **Ratan OS Lite GUI 7.3** (`687c763c7c139d6a9a8d6c86d24a241763eb9dcb1e75efc91ac16400116551f7`) + **Toolkit v1.4.1** in a browser-based **4-core / 8 GB** GitHub Codespace with **noVNC Desktop (`:6080`)** and the **passwordless VM Command Center (`:8090`)**:
+
+- Turnkey VM (`ratan-os-vm` PR branch): https://codespaces.new/Ratan-patel/ratan-os-vm/tree/feat/cybersec-v2.7
+- Turnkey VM (`main` after merge): https://codespaces.new/Ratan-patel/ratan-os-vm/tree/main
+- Standalone Web Hub (`ratan-audit v1.7` + AI): https://ratan-patel.github.io/ratan-os-app.html
+
+### Verification & SBOM/CBOM (`v1.7.0`)
+
+```bash
+bash scripts/verify-repo.sh
+./lite-ai/config/includes.chroot/usr/local/bin/ratan-audit --json --sarif --cbom --sbom report.txt
+```
+
 ## Project links
 
 - [Ratan OS Release & Trust Center](https://ratan-patel.github.io/ratan-os-release.html)

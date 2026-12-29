@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+umask 077
 
 RUNTIME_DIR="${RATAN_AI_RUNTIME_DIR:-/usr/local/lib/ratan-ai}"
 MODEL_FILE="${RATAN_AI_MODEL:-/usr/local/share/ratan-ai/models/Qwen3-4B-Q4_K_M.gguf}"
@@ -7,8 +8,7 @@ HOST="127.0.0.1"
 PORT="${RATAN_AI_PORT:-8080}"
 THREADS="${RATAN_AI_THREADS:-$(nproc 2>/dev/null || echo 2)}"
 CTX_SIZE="${RATAN_AI_CTX:-4096}"
-PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/ratan-ai-server.pid"
-LOG_FILE="${XDG_RUNTIME_DIR:-/tmp}/ratan-ai-server.log"
+MY_UID="$(id -u)"
 
 usage() {
   cat <<'EOF'
@@ -17,17 +17,126 @@ Ratan AI Assistant (Offline Qwen3-4B via llama.cpp)
 Usage:
   ratan-ai start    Start local llama-server at http://127.0.0.1:8080 (default)
   ratan-ai cli      Launch interactive offline terminal chat
-  ratan-ai status   Check model checksum and local server status
-  ratan-ai doctor   Diagnose runtime binaries, RAM, model, and API health
+  ratan-ai status   Check RAM, model checksum, and local server status
+  ratan-ai doctor   Diagnose runtime binaries, RAM, model checksum, and API health
   ratan-ai verify   Verify llama.cpp binaries and model SHA-256 digest
   ratan-ai stop     Stop running local llama-server
   ratan-ai help     Show this help message
 
 Environment:
-  RATAN_AI_PORT     Port on 127.0.0.1 (default: 8080)
+  RATAN_AI_PORT     Port on 127.0.0.1 (1..65535, default: 8080)
   RATAN_AI_THREADS  CPU threads (default: nproc)
   RATAN_AI_CTX      Context window tokens (default: 4096)
 EOF
+}
+
+validate_port() {
+  if [[ ! "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+    echo "Invalid RATAN_AI_PORT: ${PORT} (must be integer 1..65535)" >&2
+    exit 2
+  fi
+}
+
+validate_positive_int() {
+  local name="$1"
+  local val="$2"
+  if [[ ! "${val}" =~ ^[0-9]+$ ]] || (( val < 1 )); then
+    echo "Invalid ${name}: ${val} (must be positive integer)" >&2
+    exit 2
+  fi
+}
+
+select_state_dir() {
+  local candidate=""
+  if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && ! -L "${XDG_RUNTIME_DIR}" ]]; then
+    if [[ "$(stat -c '%u' "${XDG_RUNTIME_DIR}")" == "${MY_UID}" ]]; then
+      candidate="${XDG_RUNTIME_DIR}/ratan-ai"
+    fi
+  fi
+  if [[ -z "${candidate}" && -n "${HOME:-}" && -d "${HOME}" && ! -L "${HOME}" ]]; then
+    if [[ "$(stat -c '%u' "${HOME}")" == "${MY_UID}" ]]; then
+      candidate="${HOME}/.cache/ratan-ai"
+    fi
+  fi
+  if [[ -z "${candidate}" ]]; then
+    candidate="/tmp/ratan-ai-${MY_UID}"
+  fi
+  STATE_DIR="${candidate}"
+  PID_FILE="${STATE_DIR}/llama-server-${PORT}.pid"
+  LOG_FILE="${STATE_DIR}/llama-server-${PORT}.log"
+}
+
+ensure_private_state_dir() {
+  if [[ -L "${STATE_DIR}" ]]; then
+    echo "Refusing symlink runtime directory: ${STATE_DIR}" >&2
+    exit 2
+  fi
+  if [[ ! -e "${STATE_DIR}" ]]; then
+    mkdir -p "${STATE_DIR}"
+  fi
+  if [[ ! -d "${STATE_DIR}" || -L "${STATE_DIR}" ]]; then
+    echo "Runtime path is not a valid directory: ${STATE_DIR}" >&2
+    exit 2
+  fi
+  if [[ "$(stat -c '%u' "${STATE_DIR}")" != "${MY_UID}" ]]; then
+    echo "Runtime directory not owned by current user (UID ${MY_UID}): ${STATE_DIR}" >&2
+    exit 2
+  fi
+  chmod 0700 "${STATE_DIR}"
+}
+
+check_model_checksum() {
+  local model_base sum_file
+  model_base="$(basename "${MODEL_FILE}")"
+  sum_file="${MODEL_FILE}.sha256"
+  if [[ ! -f "${MODEL_FILE}" ]]; then
+    echo "MISSING_MODEL"
+    return 1
+  fi
+  if [[ -L "${sum_file}" || ! -f "${sum_file}" ]]; then
+    echo "MISSING_SHA256"
+    return 1
+  fi
+  if ! awk -v base="${model_base}" -v full="${MODEL_FILE}" '
+    NF >= 2 {
+      count++
+      hash = $1
+      path = $2
+      sub(/^\*/, "", path)
+      sub(/^\.\//, "", path)
+      if (hash ~ /^[0-9a-fA-F]{64}$/ && (path == base || path == full)) {
+        ok = 1
+      }
+    }
+    END { exit !(count == 1 && ok == 1) }
+  ' "${sum_file}"; then
+    echo "INVALID_SHA256_FILE"
+    return 1
+  fi
+  if (cd "$(dirname "${MODEL_FILE}")" && sha256sum --check --status "$(basename "${sum_file}")"); then
+    echo "OK"
+    return 0
+  fi
+  echo "FAILED"
+  return 1
+}
+
+ram_summary() {
+  if [[ -r /proc/meminfo ]]; then
+    awk '
+      /^MemTotal:/ { total_kb = $2 }
+      /^MemAvailable:/ { avail_kb = $2 }
+      END {
+        if (total_kb > 0) {
+          printf "%.1f GiB total / %.1f GiB available", total_kb / 1048576, avail_kb / 1048576
+        } else {
+          print "unavailable"
+        }
+      }
+    ' /proc/meminfo
+  else
+    echo "unavailable"
+  fi
 }
 
 verify_assets() {
@@ -39,49 +148,73 @@ verify_assets() {
     echo "Missing model file: ${MODEL_FILE}" >&2
     exit 3
   fi
-  if [[ -f "${MODEL_FILE}.sha256" ]]; then
-    (cd "$(dirname "${MODEL_FILE}")" && sha256sum --check --status "$(basename "${MODEL_FILE}").sha256") || {
-      echo "Model SHA-256 verification failed: ${MODEL_FILE}" >&2
-      exit 4
-    }
+  local csum_status
+  csum_status="$(check_model_checksum || true)"
+  if [[ "${csum_status}" != "OK" ]]; then
+    echo "Model SHA-256 verification failed (${csum_status}): ${MODEL_FILE}" >&2
+    exit 4
   fi
 }
 
 is_running() {
-  if [[ -f "${PID_FILE}" ]]; then
-    local pid
-    pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-      return 0
-    fi
+  if [[ -L "${STATE_DIR}" || ! -d "${STATE_DIR}" ]]; then
+    return 1
+  fi
+  if [[ "$(stat -c '%u' "${STATE_DIR}")" != "${MY_UID}" ]]; then
+    return 1
+  fi
+  if [[ -L "${PID_FILE}" || ! -f "${PID_FILE}" ]]; then
+    return 1
+  fi
+  local pid comm argv0
+  pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
+  if [[ ! "${pid}" =~ ^[0-9]+$ ]] || (( pid <= 1 )); then
+    return 1
+  fi
+  if ! kill -0 "${pid}" 2>/dev/null; then
+    return 1
+  fi
+  comm="$(cat "/proc/${pid}/comm" 2>/dev/null || true)"
+  argv0="$(tr '\0' '\n' < "/proc/${pid}/cmdline" 2>/dev/null | head -n 1 || true)"
+  if [[ "${comm}" == "llama-server" || "$(basename "${argv0:-}")" == "llama-server" ]]; then
+    return 0
   fi
   return 1
 }
 
 cmd_status() {
-  echo "Model : ${MODEL_FILE}"
+  local csum_status
+  csum_status="$(check_model_checksum || true)"
+  echo "Model   : ${MODEL_FILE}"
   if [[ -f "${MODEL_FILE}" ]]; then
-    echo "Size  : $(stat -c '%s' "${MODEL_FILE}") bytes"
+    echo "Size    : $(stat -c '%s' "${MODEL_FILE}") bytes"
   else
-    echo "Size  : missing"
+    echo "Size    : missing"
   fi
+  echo "Checksum: ${csum_status}"
+  echo "RAM     : $(ram_summary)"
   if is_running; then
-    echo "Server: running (PID $(cat "${PID_FILE}")) at http://${HOST}:${PORT}/v1"
+    echo "Server  : running (PID $(cat "${PID_FILE}")) at http://${HOST}:${PORT}/v1"
   else
-    echo "Server: stopped"
+    echo "Server  : stopped"
   fi
 }
 
 cmd_doctor() {
+  local csum_status
+  csum_status="$(check_model_checksum || true)"
   echo "Ratan AI Doctor"
-  echo "  Runtime dir : ${RUNTIME_DIR} ($( [[ -x "${RUNTIME_DIR}/llama-server" ]] && echo OK || echo MISSING ))"
-  echo "  Model file  : ${MODEL_FILE} ($( [[ -f "${MODEL_FILE}" ]] && echo PRESENT || echo MISSING ))"
+  echo "  Runtime dir  : ${RUNTIME_DIR} ($( [[ -x "${RUNTIME_DIR}/llama-server" && -x "${RUNTIME_DIR}/llama-cli" ]] && echo OK || echo MISSING ))"
+  echo "  Model file   : ${MODEL_FILE} ($( [[ -f "${MODEL_FILE}" ]] && echo PRESENT || echo MISSING ))"
+  echo "  Model SHA-256: ${csum_status}"
+  echo "  System RAM   : $(ram_summary)"
+  echo "  State dir    : ${STATE_DIR}"
   echo "  Bind endpoint: http://${HOST}:${PORT}/v1"
-  echo "  Threads/Ctx : ${THREADS} threads / ${CTX_SIZE} ctx"
+  echo "  Threads/Ctx  : ${THREADS} threads / ${CTX_SIZE} ctx"
   if command -v curl >/dev/null 2>&1 && curl -fsS "http://${HOST}:${PORT}/health" >/dev/null 2>&1; then
-    echo "  Health probe: healthy"
+    echo "  Health probe : healthy"
   else
-    echo "  Health probe: offline"
+    echo "  Health probe : offline"
   fi
 }
 
@@ -90,17 +223,46 @@ cmd_stop() {
     local pid
     pid="$(cat "${PID_FILE}")"
     kill "${pid}" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      kill -0 "${pid}" 2>/dev/null || break
+      sleep 0.2
+    done
     rm -f "${PID_FILE}"
     echo "Stopped ratan-ai server (PID ${pid})."
   else
-    rm -f "${PID_FILE}"
+    if [[ -d "${STATE_DIR}" && ! -L "${STATE_DIR}" && "$(stat -c '%u' "${STATE_DIR}")" == "${MY_UID}" ]]; then
+      rm -f "${PID_FILE}"
+    fi
     echo "ratan-ai server is not running."
   fi
 }
 
+build_ld_library_path() {
+  printf '%s' "${RUNTIME_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}
+
+SERVER_PID=""
+cleanup_server() {
+  trap - INT TERM
+  if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
+    kill "${SERVER_PID}" 2>/dev/null || true
+    wait "${SERVER_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${PID_FILE:-}" && -f "${PID_FILE}" ]]; then
+    if [[ -z "${SERVER_PID}" || "$(cat "${PID_FILE}" 2>/dev/null || true)" == "${SERVER_PID}" ]]; then
+      rm -f "${PID_FILE}"
+    fi
+  fi
+  SERVER_PID=""
+}
+
 cmd_cli() {
+  validate_positive_int "RATAN_AI_THREADS" "${THREADS}"
+  validate_positive_int "RATAN_AI_CTX" "${CTX_SIZE}"
   verify_assets
-  export LD_LIBRARY_PATH="${RUNTIME_DIR}:${LD_LIBRARY_PATH:-}"
+  local ld_path
+  ld_path="$(build_ld_library_path)"
+  export LD_LIBRARY_PATH="${ld_path}"
   exec "${RUNTIME_DIR}/llama-cli" \
     -m "${MODEL_FILE}" \
     -t "${THREADS}" \
@@ -110,10 +272,25 @@ cmd_cli() {
 }
 
 cmd_start() {
+  validate_positive_int "RATAN_AI_THREADS" "${THREADS}"
+  validate_positive_int "RATAN_AI_CTX" "${CTX_SIZE}"
   verify_assets
-  export LD_LIBRARY_PATH="${RUNTIME_DIR}:${LD_LIBRARY_PATH:-}"
+  ensure_private_state_dir
+  local ld_path
+  ld_path="$(build_ld_library_path)"
+  export LD_LIBRARY_PATH="${ld_path}"
+
+  local server_pid healthy=0
   if is_running; then
-    echo "Ratan AI already running at http://${HOST}:${PORT}"
+    server_pid="$(cat "${PID_FILE}")"
+    if command -v curl >/dev/null 2>&1 && curl -fsS "http://${HOST}:${PORT}/health" >/dev/null 2>&1; then
+      healthy=1
+      echo "Ratan AI already running at http://${HOST}:${PORT}"
+    else
+      echo "Ratan AI process (PID ${server_pid}) is running but /health is not ready yet." >&2
+      echo "Log     : ${LOG_FILE}" >&2
+      exit 6
+    fi
   else
     echo "Starting offline Qwen3-4B server on http://${HOST}:${PORT} (threads=${THREADS})..."
     "${RUNTIME_DIR}/llama-server" \
@@ -123,24 +300,67 @@ cmd_start() {
       -t "${THREADS}" \
       -c "${CTX_SIZE}" \
       >"${LOG_FILE}" 2>&1 &
-    echo "$!" > "${PID_FILE}"
+    server_pid="$!"
+    SERVER_PID="${server_pid}"
+    printf '%s\n' "${server_pid}" > "${PID_FILE}"
+
+    trap 'cleanup_server; exit 130' INT
+    trap 'cleanup_server; exit 143' TERM
+
+    local _
     for _ in $(seq 1 30); do
-      if curl -fsS "http://${HOST}:${PORT}/health" >/dev/null 2>&1; then
+      if ! kill -0 "${server_pid}" 2>/dev/null; then
+        echo "llama-server exited prematurely (check ${LOG_FILE})." >&2
+        tail -n 20 "${LOG_FILE}" >&2 || true
+        rm -f "${PID_FILE}"
+        SERVER_PID=""
+        trap - INT TERM
+        exit 5
+      fi
+      if command -v curl >/dev/null 2>&1 && curl -fsS "http://${HOST}:${PORT}/health" >/dev/null 2>&1; then
+        healthy=1
         break
       fi
       sleep 1
     done
+
+    if [[ "${healthy}" -ne 1 ]]; then
+      echo "llama-server failed health check on http://${HOST}:${PORT}/health (check ${LOG_FILE})." >&2
+      cleanup_server
+      exit 6
+    fi
   fi
-  echo "Web UI  : http://${HOST}:${PORT}"
-  echo "API     : http://${HOST}:${PORT}/v1"
-  echo "Log     : ${LOG_FILE}"
-  if command -v xdg-open >/dev/null 2>&1 && [[ -n "${DISPLAY:-}" ]]; then
-    xdg-open "http://${HOST}:${PORT}" >/dev/null 2>&1 &
+
+  if [[ "${healthy}" -eq 1 ]]; then
+    echo "Web UI  : http://${HOST}:${PORT}"
+    echo "API     : http://${HOST}:${PORT}/v1"
+    echo "Log     : ${LOG_FILE}"
+    if command -v xdg-open >/dev/null 2>&1 && [[ -n "${DISPLAY:-}" ]]; then
+      xdg-open "http://${HOST}:${PORT}" >/dev/null 2>&1 &
+    fi
   fi
-  wait "$(cat "${PID_FILE}")" 2>/dev/null || true
+
+  wait "${server_pid}" 2>/dev/null || true
+  trap - INT TERM
+  SERVER_PID=""
+  if [[ -n "${PID_FILE}" && -f "${PID_FILE}" ]]; then
+    if [[ "$(cat "${PID_FILE}" 2>/dev/null || true)" == "${server_pid}" ]]; then
+      rm -f "${PID_FILE}"
+    fi
+  fi
 }
 
 SUBCMD="${1:-start}"
+case "${SUBCMD}" in
+  help|-h|--help)
+    usage
+    exit 0
+    ;;
+esac
+
+validate_port
+select_state_dir
+
 case "${SUBCMD}" in
   start) cmd_start ;;
   cli) cmd_cli ;;
@@ -148,10 +368,9 @@ case "${SUBCMD}" in
   doctor) cmd_doctor ;;
   verify) verify_assets && echo "Ratan AI runtime and model assets verified." ;;
   stop) cmd_stop ;;
-  help|-h|--help) usage ;;
   *)
     echo "Unknown subcommand: ${SUBCMD}" >&2
     usage >&2
-    exit 1
+    exit 2
     ;;
 esac

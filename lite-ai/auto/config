@@ -7,7 +7,7 @@ lb config noauto \
   --architectures amd64 \
   --archive-areas "main non-free-firmware" \
   --binary-images iso-hybrid \
-  --security false \
+  --security true \
   --bootloader syslinux \
   --syslinux-theme live-build \
   --debian-installer false \

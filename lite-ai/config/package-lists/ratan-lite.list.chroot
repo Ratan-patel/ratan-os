@@ -29,6 +29,8 @@ htop
 lsof
 file
 iproute2
+openssh-client
+openssl
 
 # Collection: Network & Discovery.
 nmap

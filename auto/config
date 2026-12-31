@@ -7,7 +7,7 @@ lb config noauto \
   --architectures amd64 \
   --archive-areas "main non-free-firmware" \
   --binary-images iso-hybrid \
-  --security false \
+  --security true \
   --bootloader syslinux \
   --syslinux-theme live-build \
   --debian-installer false \
@@ -24,9 +24,7 @@ lb config noauto \
   --mirror-chroot-security http://deb.debian.org/debian-security \
   --parent-mirror-binary-security http://deb.debian.org/debian-security \
   --mirror-binary-security http://deb.debian.org/debian-security \
-  --archive-areas "main non-free-firmware" \
   --iso-application "Ratan OS — Authorized Security Live" \
   --iso-publisher "Ratan OS Project" \
   --iso-volume "RATANOS" \
-  --distribution trixie \
   "${@}"
